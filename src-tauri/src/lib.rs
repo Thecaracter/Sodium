@@ -3232,7 +3232,10 @@ fn hello_available_blocking() -> bool {
     use windows::Security::Credentials::UI::{
         UserConsentVerifier, UserConsentVerifierAvailability,
     };
-    use windows_future::Async;
+    // No windows_future::Async import: in windows-future 0.3
+    // `.join()` on IAsyncOperation is an inherent method, and
+    // the Async trait itself is not nameable from outside the
+    // crate (its module is private — CI E0603).
     (|| -> windows::core::Result<bool> {
         let avail = UserConsentVerifier::CheckAvailabilityAsync()?.join()?;
         Ok(avail == UserConsentVerifierAvailability::Available)
@@ -3253,7 +3256,7 @@ fn hello_available_blocking() -> bool {
 fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
     use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
-    use windows_future::{Async, IAsyncOperation};
+    use windows_future::IAsyncOperation;
     (|| -> windows::core::Result<bool> {
         let interop: IUserConsentVerifierInterop =
             windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
@@ -3331,7 +3334,19 @@ fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool 
         let Ok(hwnd) = window.hwnd() else {
             return false;
         };
-        if !run_on_com_thread(move || hello_verify_blocking(hwnd)).unwrap_or(false) {
+        // HWND wraps a raw pointer, so it is not Send and
+        // cannot cross into the COM thread as-is. Window
+        // handles are valid process-wide, so send the handle
+        // value as a usize and rebuild the HWND inside the
+        // closure (the standard pattern for HWND + threads).
+        let hwnd_raw = hwnd.0 as usize;
+        let verified = run_on_com_thread(move || {
+            hello_verify_blocking(windows::Win32::Foundation::HWND(
+                hwnd_raw as *mut std::ffi::c_void,
+            ))
+        })
+        .unwrap_or(false);
+        if !verified {
             return false;
         }
     }

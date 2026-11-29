@@ -1611,3 +1611,21 @@ Aplikasi PIN di Pengaturan → Umum digantikan kontrol asli.
   (tidak berguna disalin ke mesin lain, tetapi bisa dibuka
   proses apa pun yang berjalan sebagai pengguna yang
   sama); layanan tetap hidup di latar selama terkunci.
+- **Perbaikan compile** (build branch pertama v0.15.0
+  gagal, 3 error, semua di kode Hello): (1) trait
+  `windows_future::Async` tidak bisa diimpor — modulnya
+  privat di windows-future 0.3 (E0603). Ternyata impornya
+  memang tidak perlu: `.join()` pada `IAsyncOperation`
+  adalah *inherent method* di crate itu (src/join.rs),
+  jadi kedua impor `Async` dihapus, bukan diganti jalur;
+  yang tinggal `windows_future::IAsyncOperation` (tipe
+  publik lewat `pub use bindings::*`). (2) `HWND` tidak
+  `Send` (E0277) sehingga tidak bisa ditangkap closure
+  `run_on_com_thread`: nilai handle dikirim sebagai
+  `usize` dan `HWND` dibangun ulang di dalam thread COM —
+  handle jendela berlaku proses-wide, jadi pola ini aman.
+  Audit keluarga yang sama: `windows_future` hanya dipakai
+  dua titik itu; pemanggil `run_on_com_thread` hanya dua
+  (satu lagi fn-pointer tanpa tangkapan); tidak ada trait
+  privat lain dan tidak ada tipe non-Send lain yang
+  tertangkap.
