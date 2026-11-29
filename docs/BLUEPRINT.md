@@ -1399,3 +1399,103 @@ sudah terbungkus semua: `CoreWebView2()`,
 di `emit_download_progress`), `Cancel` / `Pause` /
 `Resume` pada command unduhan, dan `ShellExecuteW`
 pada `open_file`. Versi tetap 0.14.0.
+
+## 27. Catatan v0.14.1 (29 Nov 2026) — Notifikasi ganda diperbaiki
+
+Laporan Agung (dengan tangkapan layar): Panel Notifikasi
+mencatat **setiap notifikasi tepat dua kali** — layanan,
+judul, isi, dan waktu identik, berdampingan. Terjadi di
+dua layanan berbeda (Duoke dan WhatsApp), jadi sifatnya
+sistemik.
+
+### Akar masalah: handler jembatan terdaftar dua kali
+
+Bukan di bridge.js dan bukan ulah situs. Urutan
+kejadiannya, semua terverifikasi dari kode + source
+crate yang terkunci:
+
+1. `attach_bridge` mendaftarkan handler
+   `WebMessageReceived` di dalam closure `with_webview`,
+   dan (sejak pengerasan v0.10.1) menandai label di
+   `bridge_attached` **di dalam closure itu juga**, hanya
+   sesudah `add_WebMessageReceived` mengembalikan Ok.
+2. `with_webview` pada tauri-runtime-wry 2.12.5 tidak
+   menjalankan closure di tempat — ia hanya
+   **mengantrekannya** ke event loop
+   (`send_user_message(Message::Webview(...))`). Jadi
+   sesaat sesudah `create_service_webview` memanggil
+   `attach_bridge`, tanda di `bridge_attached` belum ada.
+3. `switch_service` (dan jalur pendamping split)
+   memanggil `ensure_bridge_attached` **secara sinkron
+   tepat sesudah** `create_service_webview` dalam
+   pemanggilan command yang sama. Set masih kosong →
+   `attach_bridge` dipanggil kedua kalinya → closure
+   kedua antre.
+4. Kedua closure akhirnya berjalan; masing-masing
+   mendaftarkan handler-nya sendiri ke CoreWebView2
+   yang sama. `WebMessageReceived` bersifat
+   multi-pendaftar, jadi **setiap pesan jembatan
+   terkirim tepat dua kali** → setiap notifikasi
+   tercatat tepat dua kali, di semua layanan yang dibuat
+   lewat jalur tampil. Persis gejala di laporan.
+
+Dua tersangka lain diperiksa dan gugur sebagai akar
+utama: (b) skrip inisialisasi WebView2 memang berjalan
+juga di sub-frame dan guard `__sodiumBridge` bersifat
+per-frame, tapi ganda dari jalur itu mensyaratkan situs
+menembak notifikasi yang sama dari dua frame — tidak
+menjelaskan semua notifikasi di dua layanan ikut ganda;
+(c) dua hook bridge (konstruktor `Notification` dan
+`showNotification`) menembak untuk dua panggilan API
+yang berbeda, bukan satu kejadian — satu notifikasi
+yang terlihat pengguna normalnya lewat tepat satu pintu.
+
+### Perbaikan berlapis
+
+1. **Sumbernya (Rust)** — `attach_bridge` sekarang
+   **mengklaim label secara sinkron** di `bridge_attached`
+   sebelum closure diantrekan; label yang sudah diklaim
+   tidak pernah dipasang dua kali, bagaimana pun urutan
+   panggilannya. Klaim **dilepas di dalam closure** bila
+   registrasi benar-benar gagal (CoreWebView2 error atau
+   `add_WebMessageReceived` error), supaya asuransi
+   coba-lagi `ensure_bridge_attached` dari v0.10.1 tetap
+   hidup. Registrasi kini tepat-satu-kali.
+2. **Sisi bridge** — laporan `notif` kini membawa
+   **`tag`** (`options.tag` dari kedua hook; field
+   opsional, pesan tetap v1 dan kompatibel mundur), plus
+   dedupe singkat di halaman: laporan identik
+   (judul+isi+tag) dalam 2 detik dibuang sebelum keluar
+   halaman — memangkas gema satu-halaman bila sebuah
+   situs memanggil kedua pintu untuk satu kejadian.
+3. **Pertahanan utama (Rust)** — semua pencatatan
+   melewati `record_notification`:
+   - **Tag**: laporan bertag tidak kosong yang tag-nya
+     sama dengan entri terakhir bertag itu dari layanan
+     yang sama **menggantikan** entri tersebut (isi +
+     waktu diperbarui, entri pindah ke posisi terbaru,
+     jumlah tidak berubah) — semantik Notification API:
+     tag sama = notifikasi yang sama diperbarui.
+   - **Identik 5 detik**: laporan yang identik persis
+     (layanan + judul + isi) dengan entri yang tercatat
+     dalam 5 detik terakhir **dibuang**. Pesan sah yang
+     benar-benar berulang di luar jendela itu tercatat
+     normal.
+   - Laporan yang dibuang tidak mengubah store: tidak
+     ada emit `notif-added`, tidak ada penulisan file.
+     Penggantian tag tersimpan diam-diam (panel membaca
+     ulang daftar saat dibuka; penggantian bukan
+     notifikasi baru).
+   - `load_notifications` menjalankan dedupe yang sama
+     atas isi `notifications.json` saat start, jadi
+     daftar lama yang sudah terlanjur ganda **bersih
+     sendiri** pada start pertama sesudah update. Field
+     `tag` di `PageNotification` memakai
+     `#[serde(default)]` supaya store lama tanpa field
+     itu tetap terbaca.
+
+Catatan samping (di luar cakupan perbaikan ini):
+`attach_download_observer` v0.14.0 memakai pola
+tanda-di-dalam-closure yang sama dengan `dl_observed` —
+bila gejalanya muncul di progres unduhan (emit dobel),
+obatnya pola klaim sinkron yang sama.

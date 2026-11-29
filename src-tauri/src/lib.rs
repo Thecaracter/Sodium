@@ -103,15 +103,21 @@ struct AppState {
     /// notification panel will surface.
     bridge_contacts: Mutex<HashMap<String, BridgeContact>>,
     /// Labels of service webviews whose bridge handler is
-    /// ACTUALLY registered (v0.10.1). attach_bridge marks a
-    /// label only when add_WebMessageReceived returns Ok —
-    /// every failure on that path is otherwise silent.
-    /// switch_service and split_set_companion consult this
-    /// set and re-attach when a live webview is missing from
-    /// it, so a failed registration at creation time is
-    /// retried instead of permanent. Cleared in
-    /// clear_bridge_state, with the rest of the per-webview
-    /// bridge state.
+    /// registered — or claimed for registration (v0.14.1).
+    /// attach_bridge claims a label synchronously, before
+    /// its with_webview closure is queued, and releases the
+    /// claim inside the closure when registration actually
+    /// fails. (v0.10.1 marked the label inside the closure,
+    /// after add_WebMessageReceived returned Ok; the show
+    /// paths' ensure_bridge_attached ran before the queued
+    /// closure and attached a second handler — the
+    /// duplicate-notification bug v0.14.1 fixes. See
+    /// attach_bridge.) switch_service and
+    /// split_set_companion consult this set and re-attach
+    /// when a live webview is missing from it, so a failed
+    /// registration at creation time is retried instead of
+    /// permanent. Cleared in clear_bridge_state, with the
+    /// rest of the per-webview bridge state.
     bridge_attached: Mutex<HashSet<String>>,
     /// Label of the service webview currently shown. Alive service
     /// webviews are stacked native controls, so exactly one may
@@ -299,13 +305,20 @@ struct DownloadProgress {
 /// One page notification the bridge script recorded (v0.10.0),
 /// listed by the v0.11.0 notification panel and persisted to
 /// notifications.json. `at_ms` is Sodium's own receive time:
-/// the page's clock is not trusted.
+/// the page's clock is not trusted. `tag` is the page's own
+/// notification tag (v0.14.1) when it set one — the
+/// Notification API treats a repeated tag as the same
+/// notification updated, and the store mirrors that (see
+/// record_notification). Serde-defaulted so stores written
+/// before v0.14.1 (no tag field) still load.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PageNotification {
     service_id: String,
     title: String,
     body: String,
     at_ms: u64,
+    #[serde(default)]
+    tag: String,
 }
 
 fn unix_ms() -> u64 {
@@ -929,10 +942,24 @@ fn create_service_webview(
 /// registration result), so a dead registration was silent
 /// and permanent — one of the two suspects for Agung's
 /// "no media detected at all" test. Now the handler counts
-/// RAW contact before anything else, and the label is marked
-/// in bridge_attached only when registration returns Ok, so
-/// the show paths can re-attach (ensure_bridge_attached)
-/// instead of leaving the bridge dead.
+/// RAW contact before anything else.
+///
+/// v0.14.1 — the mark is CLAIMED synchronously, before the
+/// closure is queued, and released inside the closure when
+/// registration actually fails, so ensure_bridge_attached
+/// can still retry a failed registration. The v0.10.1
+/// version marked the label inside the closure, after
+/// registration returned Ok — but with_webview only QUEUES
+/// the closure on the event loop (tauri-runtime-wry's
+/// with_webview is a send_user_message), and the show paths
+/// call ensure_bridge_attached synchronously right after
+/// create_service_webview. They always saw an empty set and
+/// attached a second handler; WebMessageReceived is
+/// multi-subscriber, so every bridge report was delivered
+/// twice and every notification recorded twice (Agung's
+/// duplicate-panel report, 29 Nov 2026). The up-front claim
+/// makes registration exactly-once however the calls
+/// interleave.
 #[cfg(target_os = "windows")]
 fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
@@ -941,11 +968,35 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
 
     let app = app.clone();
     let id = id.to_string();
+    // Claim the label before queueing anything (v0.14.1,
+    // see the doc comment): a label already claimed is
+    // never attached twice, however the callers interleave.
+    {
+        let state = app.state::<AppState>();
+        if !state
+            .bridge_attached
+            .lock()
+            .unwrap()
+            .insert(label_for(&id))
+        {
+            return;
+        }
+    }
     let _ = wv.with_webview(move |platform| {
         let controller = platform.controller();
         let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
             Ok(c) => c,
-            Err(_) => return,
+            Err(_) => {
+                // Release the claim so the show paths can
+                // retry instead of leaving the bridge dead.
+                let state = app.state::<AppState>();
+                state
+                    .bridge_attached
+                    .lock()
+                    .unwrap()
+                    .remove(&label_for(&id));
+                return;
+            }
         };
         let label = label_for(&id);
         let handler_app = app.clone();
@@ -977,9 +1028,13 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
             Ok(())
         }));
         let mut token = Default::default();
-        if unsafe { core.add_WebMessageReceived(&handler, &mut token) }.is_ok() {
+        if unsafe { core.add_WebMessageReceived(&handler, &mut token) }.is_err() {
+            // Registration failed: release the v0.14.1 claim
+            // so ensure_bridge_attached can retry on the
+            // next show (the retry insurance itself is
+            // v0.10.1).
             let state = app.state::<AppState>();
-            state.bridge_attached.lock().unwrap().insert(label);
+            state.bridge_attached.lock().unwrap().remove(&label);
         }
     });
 }
@@ -1431,6 +1486,67 @@ fn bridge_str(v: &serde_json::Value, key: &str, max: usize) -> String {
     }
 }
 
+/// What record_notification did with one report (v0.14.1).
+enum NotifRecord {
+    /// A genuinely new entry was appended.
+    Added,
+    /// A tagged entry was replaced by its update.
+    Replaced,
+    /// A duplicate report was refused; the store is unchanged.
+    Dropped,
+}
+
+/// Insert one recorded notification into the store,
+/// applying the v0.14.1 dedupe rules, and report what
+/// happened. Live reports and the startup load both go
+/// through here, so a store already holding doubled
+/// entries cleans itself on the first start after the
+/// update.
+///
+/// Why this exists: v0.14.0 and earlier could record one
+/// visible notification twice — the root cause was double
+/// handler registration (see attach_bridge), fixed there,
+/// but the store takes no chances: a duplicate is refused
+/// here however it arrived twice (double delivery, two
+/// frames reporting the same event, a page calling both
+/// hooked doors for one event).
+///
+/// Rules, in order:
+/// - Tag (Notification API semantics): a report with a
+///   non-empty tag whose tag matches the most recent entry
+///   from the same service REPLACES that entry — contents
+///   and time refreshed, the entry moves to the newest
+///   position, the count is unchanged.
+/// - Identical repeat: a report identical to one already
+///   stored (same service, title and body) whose stored
+///   time is within the last 5 s is dropped. A genuinely
+///   repeated message after the window is a new entry, as
+///   it should be.
+fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification) -> NotifRecord {
+    if !note.tag.is_empty() {
+        if let Some(pos) = list
+            .iter()
+            .rposition(|n| n.service_id == note.service_id && n.tag == note.tag)
+        {
+            list.remove(pos);
+            list.push(note);
+            return NotifRecord::Replaced;
+        }
+    }
+    let duplicate = list.iter().any(|n| {
+        n.service_id == note.service_id
+            && n.title == note.title
+            && n.body == note.body
+            && note.at_ms >= n.at_ms
+            && note.at_ms - n.at_ms <= 5_000
+    });
+    if duplicate {
+        return NotifRecord::Dropped;
+    }
+    list.push(note);
+    NotifRecord::Added
+}
+
 /// Handle one raw bridge message from one service's page. The
 /// page is untrusted: the payload is size-capped before
 /// parsing, the version and type must match the known
@@ -1453,25 +1569,39 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
         Some("notif") => {
             // Recorded for the notification panel (v0.11.0),
             // capped so a notification-happy page cannot grow
-            // this without bound. The panel learns about the
+            // this without bound. The panel learns about a
             // new entry at once (badge + an open list); the
-            // store file follows on a debounce.
+            // store file follows on a debounce. v0.14.1: the
+            // insert goes through record_notification's
+            // dedupe — a dropped duplicate changes nothing,
+            // so it neither emits nor persists; a tag
+            // replacement persists silently (it is an update,
+            // not a new notification, and the panel re-reads
+            // the list when it opens).
             let note = PageNotification {
                 service_id: id.to_string(),
                 title: bridge_str(&v, "title", 300),
                 body: bridge_str(&v, "body", 1000),
                 at_ms: unix_ms(),
+                tag: bridge_str(&v, "tag", 200),
             };
-            {
+            let outcome = {
                 let mut list = state.page_notifications.lock().unwrap();
-                list.push(note.clone());
+                let outcome = record_notification(&mut list, note.clone());
                 if list.len() > 200 {
                     let excess = list.len() - 200;
                     list.drain(..excess);
                 }
+                outcome
+            };
+            match outcome {
+                NotifRecord::Added => {
+                    let _ = app.emit_to(UI_LABEL, "notif-added", note);
+                    schedule_persist_notifications(app);
+                }
+                NotifRecord::Replaced => schedule_persist_notifications(app),
+                NotifRecord::Dropped => {}
             }
-            let _ = app.emit_to(UI_LABEL, "notif-added", note);
-            schedule_persist_notifications(app);
         }
         Some("hello") => {
             // Liveness hello (v0.10.1): the bridge script is
@@ -1524,9 +1654,18 @@ fn load_notifications(app: &tauri::AppHandle) -> Vec<PageNotification> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let Ok(mut list) = serde_json::from_str::<Vec<PageNotification>>(&text) else {
+    let Ok(raw) = serde_json::from_str::<Vec<PageNotification>>(&text) else {
         return Vec::new();
     };
+    // v0.14.1: stores written by older versions can hold
+    // the doubled entries the duplicate bug produced. Run
+    // them through the same dedupe as live reports (the
+    // file is chronological, as written) so the panel
+    // cleans itself on the first start after the update.
+    let mut list = Vec::with_capacity(raw.len());
+    for note in raw {
+        record_notification(&mut list, note);
+    }
     if list.len() > 200 {
         let excess = list.len() - 200;
         list.drain(..excess);

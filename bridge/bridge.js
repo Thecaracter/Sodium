@@ -29,7 +29,11 @@
 //     bridge contact, and the hello is the script's own
 //     proof of life — it lets the host distinguish "script
 //     never ran" from "handler never registered")
-//   { v: 1, t: "notif", title: "...", body: "..." }
+//   { v: 1, t: "notif", title: "...", body: "...", tag: "..." }
+//     (tag added in v0.14.1: the notification's own tag
+//     from options.tag, "" when the page set none. Rust
+//     mirrors Notification API semantics — a repeated tag
+//     is the same notification updated, not a new one.)
 //   { v: 1, t: "pagepointer" }   (v0.12.2: a pointerdown
 //     somewhere on the page, throttled here to at most one
 //     per 500 ms. It is the outside-click signal for the
@@ -87,15 +91,34 @@
   // ServiceWorkerRegistration.showNotification — the call most
   // sites make from the page before the worker displays it.
   // ------------------------------------------------------------
-  function reportNotif(title, body) {
-    post({ v: 1, t: "notif", title: cap(title, 300), body: cap(body, 1000) });
+  // v0.14.1: the report carries the notification's tag
+  // when the page set one (options.tag), and a short
+  // same-page dedupe lives here: one visible notification
+  // can occasionally be reported twice from one page (a
+  // site calling both hooked doors for one event), so an
+  // identical report inside 2 s is dropped before it
+  // leaves the page. The durable dedupe is Rust-side (see
+  // record_notification in src-tauri/src/lib.rs) — this
+  // only trims the obvious same-page echo.
+  var lastNotifKey = "";
+  var lastNotifAt = 0;
+  function reportNotif(title, body, tag) {
+    title = cap(title, 300);
+    body = cap(body, 1000);
+    tag = cap(tag, 200);
+    var key = title + "\n" + body + "\n" + tag;
+    var now = Date.now();
+    if (key === lastNotifKey && now - lastNotifAt < 2000) return;
+    lastNotifKey = key;
+    lastNotifAt = now;
+    post({ v: 1, t: "notif", title: title, body: body, tag: tag });
   }
   try {
     var NativeNotification = window.Notification;
     if (NativeNotification && !NativeNotification.__sodiumHooked) {
       var WrappedNotification = function (title, options) {
         try {
-          reportNotif(title, options && options.body);
+          reportNotif(title, options && options.body, options && options.tag);
         } catch (e) { /* never break the page's notification */ }
         return new NativeNotification(title, options);
       };
@@ -111,7 +134,7 @@
       if (!origShow.__sodiumHooked) {
         var wrappedShow = function (title, options) {
           try {
-            reportNotif(title, options && options.body);
+            reportNotif(title, options && options.body, options && options.tag);
           } catch (e) { /* never break the page's notification */ }
           return origShow.call(this, title, options);
         };
