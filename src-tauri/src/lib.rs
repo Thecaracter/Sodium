@@ -69,6 +69,16 @@ struct AppState {
     /// handler on the service webview itself (see
     /// create_service_webview).
     media_policy: Mutex<HashMap<String, String>>,
+    /// Global quiet switch (v0.13.0, Mode Senyap): while true,
+    /// the service webviews' permission handler answers Deny to
+    /// EVERY notification request, ahead of the per-service
+    /// notif_policy (which is left untouched underneath, so
+    /// unmuting restores each service's exact previous
+    /// behaviour). The UI owns the schedule/duration model and
+    /// pushes only this one effective bool — at startup, on
+    /// every settings change, and on a periodic re-evaluation
+    /// tick (see set_global_mute).
+    global_mute: Mutex<bool>,
     /// Page notifications recorded by the bridge script
     /// (v0.10.0), surfaced by the v0.11.0 notification panel.
     /// Mirrored to notifications.json in the app data dir
@@ -746,6 +756,14 @@ fn create_service_webview(
         .on_permission_request(move |_, kind| match kind {
             PermissionKind::Notifications => {
                 let state = app_for_perm.state::<AppState>();
+                // Mode Senyap (v0.13.0): the global override is
+                // checked BEFORE the per-service policy and wins
+                // over it; the policy map itself is never written
+                // by the mute, so ending the mute restores the
+                // exact previous answers.
+                if *state.global_mute.lock().unwrap() {
+                    return PermissionResponse::Deny;
+                }
                 let policy = state.notif_policy.lock().unwrap();
                 match policy.get(&id_for_perm).map(String::as_str) {
                     Some("default") => PermissionResponse::Default,
@@ -1177,18 +1195,51 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
 /// System tray icon: left-click brings the window back, the menu
 /// offers Buka/Keluar. Quitting only happens from that menu —
 /// closing the window hides it instead (see on_window_event).
-fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+/// The tray menu, rebuilt whenever the Mode Senyap state
+/// flips so the check mark always shows the effective state
+/// the UI last pushed (see set_global_mute). The menu events
+/// are handled by the tray icon's on_menu_event regardless of
+/// which menu instance is attached, so replacing the menu
+/// does not disturb the handler.
+fn make_tray_menu(app: &tauri::AppHandle, muted: bool) -> tauri::Result<tauri::menu::Menu> {
+    use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem};
     let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium", true, None::<&str>)?;
+    let mute_item = CheckMenuItem::with_id(
+        app,
+        "tray-mute",
+        "Mode Senyap",
+        true,
+        muted,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "tray-quit", "Keluar", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+    MenuBuilder::new(app)
+        .item(&open_item)
+        .item(&mute_item)
+        .separator()
+        .item(&quit_item)
+        .build()
+}
+
+fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let menu = make_tray_menu(app, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("Sodium")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray-open" => show_main_window(app),
+            // Mode Senyap from the tray is a plain until-off
+            // toggle. The mute model (durations, schedule,
+            // persistence) lives in the UI, so the click is
+            // forwarded there as an event; the UI flips its
+            // manual state and pushes the new effective bool
+            // back through set_global_mute, which rebuilds
+            // this menu with the authoritative check mark.
+            "tray-mute" => {
+                let _ = app.emit_to(UI_LABEL, "mute-toggle", ());
+            }
             "tray-quit" => begin_graceful_shutdown(app),
             _ => {}
         })
@@ -1646,6 +1697,38 @@ fn set_service_media(state: State<'_, AppState>, id: String, mode: String) {
     state.media_policy.lock().unwrap().insert(id, mode);
 }
 
+/// Set the global Mode Senyap override (v0.13.0): while on,
+/// the service webviews' permission handler answers Deny to
+/// every notification request, ahead of the per-service
+/// policies (which stay untouched underneath). The UI owns
+/// the whole model — manual duration, the Jadwal Tenang
+/// schedule, persistence — and pushes only the effective
+/// bool: at startup, on every settings change, and on a
+/// periodic re-evaluation tick so a schedule boundary or an
+/// expiring duration lands on time. The permission handler
+/// reads the flag on every request, so the change also
+/// reaches webviews that are already alive (for their NEXT
+/// request; a permission a page already holds is stored in
+/// its WebView2 profile and cannot be revoked from here).
+/// When the value actually flips, the tray menu is rebuilt
+/// so its Mode Senyap check mark shows the new state.
+#[tauri::command]
+fn set_global_mute(app: tauri::AppHandle, state: State<'_, AppState>, muted: bool) {
+    let flipped = {
+        let mut flag = state.global_mute.lock().unwrap();
+        let flipped = *flag != muted;
+        *flag = muted;
+        flipped
+    };
+    if flipped {
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            if let Ok(menu) = make_tray_menu(&app, muted) {
+                let _ = tray.set_menu(menu);
+            }
+        }
+    }
+}
+
 /// Enter split view (v0.9.0): the active service becomes the
 /// main (left) pane at the given ratio; a chosen companion takes
 /// the right pane, otherwise the right side stays empty for the
@@ -2085,6 +2168,7 @@ pub fn run() {
             set_service_zoom,
             set_service_notif,
             set_service_media,
+            set_global_mute,
             split_enter,
             split_exit,
             split_set_companion,

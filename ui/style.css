@@ -224,6 +224,22 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .pickerFoot button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 
 #maxAlive,#defaultZoomSel{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:4px 6px;font-size:12px}
+/* Mode Senyap (v0.13.0): moon toggle in the top bar lights
+   up with the accent while silence is effective; the Umum
+   controls reuse the settings selects/buttons and add only
+   the row layout, the schedule block and the day chips. */
+#muteBtn{position:relative}
+#muteBtn.on{color:var(--accent);background:var(--accent-dim)}
+.muteRow{flex-wrap:wrap;margin:6px 0}
+.muteRow select,.muteRow input[type="time"]{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:4px 6px;font-size:12px;font:inherit;font-size:12px}
+.muteRow .btnGhost{border:1px solid var(--border-strong);border-radius:8px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer}
+#muteStatus{color:var(--text-2);font-weight:600}
+.muteSched{margin-top:12px;border-top:1px solid var(--border);padding-top:10px}
+.muteTimeSep{color:var(--muted)}
+.muteDays{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.muteDays[hidden]{display:none}
+.muteDays label{display:flex;align-items:center;gap:4px;font-size:12px;background:var(--raised);border:1px solid var(--border-strong);padding:4px 8px;border-radius:8px;cursor:pointer}
+.muteNote{font-size:12px;margin-top:12px}
 .imgRow{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
 .imgRow button{padding:8px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
 .iconPreview{width:40px;height:40px;border-radius:10px;object-fit:cover;border:1px solid var(--border-strong)}

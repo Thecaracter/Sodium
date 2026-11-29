@@ -71,7 +71,7 @@ const store = {
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.notifSeenAt"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.notifSeenAt", "sodium.mute"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -146,6 +146,167 @@ function mediaModeOf(s) {
 }
 function pushMediaPolicy(s) {
   invoke("set_service_media", { id: s.id, mode: mediaModeOf(s) }).catch(() => {});
+}
+
+// ------------------------------------------------------------------
+// Mode Senyap (v0.13.0): one global quiet switch over every
+// service. The model lives here in the UI — a manual silence
+// (a duration, Slack-style: 30 mnt / 1 jam / 2 jam / sampai
+// besok pagi 07.00 / sampai dimatikan) OR the Jadwal Tenang,
+// one recurring window (start–end, may cross midnight, with
+// a day selection); effective = manual OR schedule. Only the
+// effective bool travels to Rust (set_global_mute), whose
+// permission handler answers Deny to every notification
+// request while it is on — ahead of, and without touching,
+// the per-service policies. The bridge recorder is NOT
+// involved: the notification panel keeps recording during
+// silence, so nothing is lost; only the toasts are held and
+// the badges hidden (see the gates in renderInboxBadge,
+// updateBadge and render). State persists as one JSON value
+// (a CFG_KEYS entry, so it rides config.json and exports);
+// a timed manual silence is stored as its end timestamp, so
+// it survives a restart and is simply re-evaluated on boot.
+const MUTE_DEFAULTS = { manualUntil: 0, manualOn: false, schedOn: false, schedStart: "22:00", schedEnd: "07:00", schedDays: "everyday", schedCustom: [1, 2, 3, 4, 5] };
+let muteCfg = loadMuteCfg();
+let muteEff = computeMute(new Date());
+let mutePushed = null; // last effective bool sent to Rust; null = never
+
+function loadMuteCfg() {
+  let c = {};
+  try { c = JSON.parse(localStorage.getItem("sodium.mute") || "{}"); } catch { c = {}; }
+  const out = { ...MUTE_DEFAULTS };
+  if (c && typeof c === "object") {
+    if (typeof c.manualUntil === "number" && c.manualUntil > 0) out.manualUntil = c.manualUntil;
+    if (typeof c.manualOn === "boolean") out.manualOn = c.manualOn;
+    if (typeof c.schedOn === "boolean") out.schedOn = c.schedOn;
+    if (/^\d{2}:\d{2}$/.test(c.schedStart || "")) out.schedStart = c.schedStart;
+    if (/^\d{2}:\d{2}$/.test(c.schedEnd || "")) out.schedEnd = c.schedEnd;
+    if (["everyday", "weekdays", "weekend", "custom"].includes(c.schedDays)) out.schedDays = c.schedDays;
+    if (Array.isArray(c.schedCustom)) out.schedCustom = c.schedCustom.filter(d => Number.isInteger(d) && d >= 0 && d <= 6);
+  }
+  return out;
+}
+function saveMuteCfg() {
+  localStorage.setItem("sodium.mute", JSON.stringify(muteCfg));
+  scheduleConfigSave();
+}
+
+function muteDayMatches(day) {
+  if (muteCfg.schedDays === "everyday") return true;
+  if (muteCfg.schedDays === "weekdays") return day >= 1 && day <= 5;
+  if (muteCfg.schedDays === "weekend") return day === 0 || day === 6;
+  return muteCfg.schedCustom.includes(day);
+}
+// The schedule window that STARTS on a given local date:
+// end <= start means it runs past midnight into the next
+// day; start == end is read as a full 24 hours.
+function muteSchedWindowAt(now) {
+  const [sh, sm] = muteCfg.schedStart.split(":").map(Number);
+  const [eh, em] = muteCfg.schedEnd.split(":").map(Number);
+  let durMin = ((eh * 60 + em) - (sh * 60 + sm)) % 1440;
+  if (durMin <= 0) durMin += 1440;
+  for (const back of [0, 1]) {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - back, sh, sm, 0, 0);
+    if (!muteDayMatches(start.getDay())) continue;
+    const endAt = start.getTime() + durMin * 60000;
+    if (now.getTime() >= start.getTime() && now.getTime() < endAt) return { active: true, endAt };
+  }
+  return { active: false, endAt: 0 };
+}
+function computeMute(now) {
+  const manual = muteCfg.manualOn || muteCfg.manualUntil > now.getTime();
+  const sched = muteCfg.schedOn ? muteSchedWindowAt(now) : { active: false, endAt: 0 };
+  return {
+    on: manual || sched.active,
+    manual,
+    manualEnd: muteCfg.manualOn ? 0 : muteCfg.manualUntil, // 0 = sampai dimatikan
+    sched: sched.active,
+    schedEndAt: sched.endAt,
+  };
+}
+function muteOnNow() { return !!(muteEff && muteEff.on); }
+
+function fmtClock(ms) {
+  const d = new Date(ms);
+  return String(d.getHours()).padStart(2, "0") + "." + String(d.getMinutes()).padStart(2, "0");
+}
+function muteDaysLabel() {
+  if (muteCfg.schedDays === "everyday") return "Setiap hari";
+  if (muteCfg.schedDays === "weekdays") return "Hari kerja";
+  if (muteCfg.schedDays === "weekend") return "Akhir pekan";
+  return "Hari pilihan";
+}
+function muteStatusText() {
+  if (muteEff.manual) return muteEff.manualEnd ? "Senyap sampai " + fmtClock(muteEff.manualEnd) : "Senyap sampai dimatikan";
+  if (muteEff.sched) return "Jadwal Tenang aktif · " + muteCfg.schedStart.replace(":", ".") + "–" + muteCfg.schedEnd.replace(":", ".");
+  if (muteCfg.schedOn) return "Nonaktif · Jadwal Tenang " + muteCfg.schedStart.replace(":", ".") + "–" + muteCfg.schedEnd.replace(":", ".") + " · " + muteDaysLabel();
+  return "Nonaktif";
+}
+
+// Recompute the effective state, push the bool to Rust when
+// it flips, and repaint the chrome that shows it (moon
+// button, status line, badges). Called at startup (via
+// resyncMute), on every settings change, and on the 30 s
+// tick, so a schedule boundary or an expiring duration is
+// picked up while the app runs.
+function evaluateMute() {
+  const was = muteEff ? muteEff.on : false;
+  muteEff = computeMute(new Date());
+  if (mutePushed !== muteEff.on) {
+    mutePushed = muteEff.on;
+    invoke("set_global_mute", { muted: muteEff.on }).catch(() => {});
+  }
+  paintMuteChrome(muteEff.on !== was);
+}
+function paintMuteChrome(stateFlipped) {
+  const btn = el("muteBtn");
+  btn.classList.toggle("on", muteEff.on);
+  btn.title = muteEff.on ? "Mode Senyap — " + muteStatusText() : "Mode Senyap";
+  el("muteStatus").textContent = muteStatusText();
+  if (stateFlipped) {
+    // Badges appear/disappear with the state: the inbox
+    // badge repaints itself, the sidebar tiles need a render.
+    renderInboxBadge(false);
+    render();
+  }
+}
+// After config.json or an import replaced the stored
+// settings wholesale: reload the model and force a fresh
+// push, exactly like the other Rust-side settings.
+function resyncMute() {
+  muteCfg = loadMuteCfg();
+  mutePushed = null;
+  evaluateMute();
+  paintMuteSettings();
+}
+
+function muteNextMorning() {
+  const n = new Date();
+  const t = new Date(n.getFullYear(), n.getMonth(), n.getDate(), 7, 0, 0, 0);
+  if (t.getTime() <= n.getTime()) t.setDate(t.getDate() + 1);
+  return t.getTime();
+}
+// Start (or replace) the manual silence from a duration key:
+// "30" | "60" | "120" | "morning" | "on".
+function startManualMute(key) {
+  if (key === "on") { muteCfg.manualOn = true; muteCfg.manualUntil = 0; }
+  else if (key === "morning") { muteCfg.manualOn = false; muteCfg.manualUntil = muteNextMorning(); }
+  else {
+    const mins = parseInt(key, 10);
+    if (!mins) return;
+    muteCfg.manualOn = false;
+    muteCfg.manualUntil = Date.now() + mins * 60000;
+  }
+  saveMuteCfg();
+  evaluateMute();
+  paintMuteSettings();
+}
+function endManualMute() {
+  muteCfg.manualOn = false;
+  muteCfg.manualUntil = 0;
+  saveMuteCfg();
+  evaluateMute();
+  paintMuteSettings();
 }
 
 // Persistent, ordered list of group names (v0.8.8). Before this,
@@ -492,6 +653,7 @@ const updatePanel = el("updatePanel");
 const quickPanel = el("quickPanel");
 const groupPanel = el("groupPanel");
 const notifMenu = el("notifMenu");
+const muteMenu = el("muteMenu");
 const permPanel = el("permPanel");
 const groupNamePanel = el("groupNamePanel");
 // The Kelola group context menu is NOT in allPanels on purpose:
@@ -499,7 +661,7 @@ const groupNamePanel = el("groupNamePanel");
 // hidden by hand (see openGroupMenu), so the panel machinery
 // never tears Kelola down underneath it.
 const groupMenu = el("groupMenu");
-const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, dlPanel, inboxPanel, updatePanel, quickPanel, groupPanel, notifMenu, permPanel, groupNamePanel];
+const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, dlPanel, inboxPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel];
 let ctxService = null;
 
 let lastFocus = null;
@@ -733,7 +895,9 @@ function updateBadge(id, popped) {
   const btn = nav.querySelector('.svc[data-svc="' + id + '"]');
   if (!btn) { render(); return; }
   let bd = btn.querySelector(".badge");
-  const n = unread.get(id) || 0;
+  // Mode Senyap (v0.13.0): hidden while silence is effective
+  // (the count in the unread map is untouched).
+  const n = muteOnNow() ? 0 : (unread.get(id) || 0);
   if (!n || disabled.has(id)) {
     if (bd) bd.remove();
     return;
@@ -814,7 +978,7 @@ function render() {
       b.appendChild(nm);
     }
     const n = unread.get(s.id);
-    if (n && !disabled.has(s.id)) {
+    if (n && !disabled.has(s.id) && !muteOnNow()) {
       const bd = document.createElement("span");
       bd.className = "badge";
       bd.textContent = n > 99 ? "99+" : String(n);
@@ -1718,6 +1882,7 @@ async function openManage() {
 function paintSettings() {
   renderManage();
   paintAdblockPanel();
+  paintMuteSettings();
   // Default zoom: snap the stored value to the nearest step
   // so the select always shows a real choice.
   let dz = getDefaultZoom();
@@ -2394,6 +2559,10 @@ function inboxUnreadCount() {
 }
 function renderInboxBadge(popped) {
   const bd = el("inboxBadge");
+  // Mode Senyap (v0.13.0): the badge is not drawn while
+  // silence is effective; the count and the watermark keep
+  // running underneath and it reappears as it was.
+  if (muteOnNow()) { bd.hidden = true; return; }
   const n = inboxUnreadCount();
   if (!n) { bd.hidden = true; return; }
   bd.hidden = false;
@@ -2660,6 +2829,85 @@ for (const b of notifMenu.querySelectorAll(".popItem")) {
       refreshNotifBtn();
     }
     await closePanels();
+  });
+}
+
+// ------------------------------------------------------------------
+// Mode Senyap controls (v0.13.0): the moon button in the top
+// bar opens the duration menu (the same popMenu pattern as
+// the bell); the tray item arrives as a "mute-toggle" event
+// and flips the manual silence as an until-off toggle; the
+// full controls live in Pengaturan → Umum. A 30 s tick
+// re-evaluates the effective state so schedule boundaries
+// and expiring durations land on time.
+el("muteBtn").addEventListener("click", async () => {
+  if (!muteMenu.hidden) { await closePanels(); return; }
+  el("muteMenuTitle").textContent = muteEff.on ? "Mode Senyap — " + muteStatusText() : "Mode Senyap";
+  const endItem = el("muteEndItem");
+  endItem.hidden = !muteEff.manual;
+  endItem.textContent = muteEff.manual && muteEff.sched ? "Akhiri senyap manual" : "Akhiri sekarang";
+  const r = el("muteBtn").getBoundingClientRect();
+  const menuLeft = Math.max(8, Math.min(r.left, window.innerWidth - 224));
+  muteMenu.style.left = menuLeft + "px";
+  muteMenu.style.top = (r.bottom + 6) + "px";
+  const originX = Math.max(0, Math.min(r.left + r.width / 2 - menuLeft, 208));
+  muteMenu.style.transformOrigin = originX + "px 0px";
+  await openPanel(muteMenu);
+});
+for (const b of muteMenu.querySelectorAll("[data-mute-dur]")) {
+  b.addEventListener("click", async () => {
+    startManualMute(b.dataset.muteDur);
+    await closePanels();
+  });
+}
+el("muteEndItem").addEventListener("click", async () => {
+  endManualMute();
+  await closePanels();
+});
+window.__TAURI__.event.listen("mute-toggle", () => {
+  if (muteEff.manual) endManualMute();
+  else startManualMute("on");
+});
+setInterval(evaluateMute, 30000);
+
+// Pengaturan → Umum: sync every Mode Senyap control from the
+// stored model (called on panel paint, on resync, and after
+// each change below, so the panel never shows a stale state).
+function paintMuteSettings() {
+  el("muteStatus").textContent = muteStatusText();
+  el("muteStopBtn").hidden = !muteEff.manual;
+  el("muteSchedOn").checked = muteCfg.schedOn;
+  el("muteSchedStart").value = muteCfg.schedStart;
+  el("muteSchedEnd").value = muteCfg.schedEnd;
+  el("muteSchedDays").value = muteCfg.schedDays;
+  el("muteSchedCustom").hidden = muteCfg.schedDays !== "custom";
+  for (const c of el("muteSchedCustom").querySelectorAll("input[data-mute-day]")) {
+    c.checked = muteCfg.schedCustom.includes(Number(c.dataset.muteDay));
+  }
+}
+el("muteStartBtn").addEventListener("click", () => startManualMute(el("muteDurSel").value));
+el("muteStopBtn").addEventListener("click", () => endManualMute());
+el("muteSchedOn").addEventListener("change", () => {
+  muteCfg.schedOn = el("muteSchedOn").checked;
+  saveMuteCfg(); evaluateMute(); paintMuteSettings();
+});
+el("muteSchedStart").addEventListener("change", () => {
+  if (/^\d{2}:\d{2}$/.test(el("muteSchedStart").value)) muteCfg.schedStart = el("muteSchedStart").value;
+  saveMuteCfg(); evaluateMute(); paintMuteSettings();
+});
+el("muteSchedEnd").addEventListener("change", () => {
+  if (/^\d{2}:\d{2}$/.test(el("muteSchedEnd").value)) muteCfg.schedEnd = el("muteSchedEnd").value;
+  saveMuteCfg(); evaluateMute(); paintMuteSettings();
+});
+el("muteSchedDays").addEventListener("change", () => {
+  muteCfg.schedDays = el("muteSchedDays").value;
+  saveMuteCfg(); evaluateMute(); paintMuteSettings();
+});
+for (const c of el("muteSchedCustom").querySelectorAll("input[data-mute-day]")) {
+  c.addEventListener("change", () => {
+    muteCfg.schedCustom = [...el("muteSchedCustom").querySelectorAll("input[data-mute-day]")]
+      .filter(x => x.checked).map(x => Number(x.dataset.muteDay));
+    saveMuteCfg(); evaluateMute(); paintMuteSettings();
   });
 }
 
@@ -3340,6 +3588,7 @@ async function applyImport(snap) {
 
   // Push the restored settings into Rust.
   invoke("set_max_alive", { max: Number(localStorage.getItem("sodium.maxAlive") || "1") });
+  resyncMute();
   for (const id of pinned) invoke("set_pinned", { id, pinned: true });
   for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
   for (const id of oldPinned) {
@@ -3487,6 +3736,10 @@ async function init() {
   // service webview is created below: the permission handler on
   // each webview reads them on every request.
   for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
+  // Mode Senyap (v0.13.0): config.json may have replaced the
+  // stored model during applyConfigFromRust, so reload it and
+  // push the effective bool before any webview exists.
+  resyncMute();
   render();
 
   // One-time favicon fetch for services that still have no icon image

@@ -28,6 +28,7 @@
         <button id="zoomIn" title="Zoom in" aria-label="Perbesar zoom">+</button>
       </div>
       <span id="dlPill" role="status" aria-live="polite" hidden></span>
+      <button id="muteBtn" class="toolBtn" title="Mode Senyap" aria-label="Mode Senyap" aria-haspopup="menu"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
       <button id="inboxBtn" class="toolBtn" title="Notifikasi semua layanan" aria-label="Buka panel notifikasi semua layanan"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg><span id="inboxBadge" class="inboxBadge" hidden></span></button>
       <button id="dlBtn" class="toolBtn" title="Riwayat unduhan" aria-label="Riwayat unduhan"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M4.5 20h15"/></svg></button>
       <button id="updateBtn" class="toolBtn wide" title="Periksa update Sodium">Cek update<span id="updateDot" class="updateDot" hidden></span></button>
@@ -131,6 +132,16 @@
     <button class="popItem" role="menuitemradio" aria-checked="false" data-notif-mode="deny"><span class="popDot"></span>Tolak</button>
   </div>
 
+  <div id="muteMenu" class="popMenu" role="menu" aria-label="Mode Senyap" hidden>
+    <div class="popTitle" id="muteMenuTitle">Mode Senyap</div>
+    <button class="popItem" role="menuitem" data-mute-dur="30">30 menit</button>
+    <button class="popItem" role="menuitem" data-mute-dur="60">1 jam</button>
+    <button class="popItem" role="menuitem" data-mute-dur="120">2 jam</button>
+    <button class="popItem" role="menuitem" data-mute-dur="morning">Sampai besok pagi (07.00)</button>
+    <button class="popItem" role="menuitem" data-mute-dur="on">Sampai dimatikan</button>
+    <button class="popItem" role="menuitem" id="muteEndItem" hidden>Akhiri sekarang</button>
+  </div>
+
   <div id="settingsPanel" class="picker" hidden role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <div class="pickerHead">
       <h2 id="settingsTitle">Pengaturan</h2>
@@ -188,12 +199,47 @@
                 </select>
               </label>
             </div>
+            <div class="setGroup">
+              <div class="setLabel">Mode Senyap</div>
+              <p class="setHelp" id="muteStatus">Nonaktif</p>
+              <div class="setRow muteRow">
+                <select id="muteDurSel" aria-label="Durasi Mode Senyap manual">
+                  <option value="30">30 menit</option>
+                  <option value="60">1 jam</option>
+                  <option value="120">2 jam</option>
+                  <option value="morning">Sampai besok pagi (07.00)</option>
+                  <option value="on">Sampai dimatikan</option>
+                </select>
+                <button id="muteStartBtn" class="btnGhost">Senyapkan</button>
+                <button id="muteStopBtn" class="btnGhost" hidden>Akhiri sekarang</button>
+              </div>
+              <div class="muteSched">
+                <label class="mgSetItem"><span>Jadwal Tenang</span><input type="checkbox" id="muteSchedOn"/></label>
+                <div class="setRow muteRow">
+                  <input type="time" id="muteSchedStart" aria-label="Jam mulai Jadwal Tenang"/>
+                  <span class="muteTimeSep">–</span>
+                  <input type="time" id="muteSchedEnd" aria-label="Jam selesai Jadwal Tenang"/>
+                  <select id="muteSchedDays" aria-label="Hari Jadwal Tenang">
+                    <option value="everyday">Setiap hari</option>
+                    <option value="weekdays">Hari kerja</option>
+                    <option value="weekend">Akhir pekan</option>
+                    <option value="custom">Pilih hari…</option>
+                  </select>
+                </div>
+                <div class="muteDays" id="muteSchedCustom" hidden>
+                  <label><input type="checkbox" data-mute-day="1"/> Sen</label>
+                  <label><input type="checkbox" data-mute-day="2"/> Sel</label>
+                  <label><input type="checkbox" data-mute-day="3"/> Rab</label>
+                  <label><input type="checkbox" data-mute-day="4"/> Kam</label>
+                  <label><input type="checkbox" data-mute-day="5"/> Jum</label>
+                  <label><input type="checkbox" data-mute-day="6"/> Sab</label>
+                  <label><input type="checkbox" data-mute-day="0"/> Min</label>
+                </div>
+              </div>
+              <p class="muted muteNote">Mode Senyap menenangkan semua layanan: permintaan izin notifikasi dijawab ditolak dan lencana belum-dibaca disembunyikan. Panel notifikasi tetap mencatat semuanya, jadi tidak ada yang hilang. Setelan notifikasi tiap layanan tidak diubah dan kembali berlaku saat Mode Senyap berakhir. Catatan: layanan yang izin notifikasinya sudah terlanjur diberikan — misalnya WhatsApp — bisa tetap memunculkan pemberitahuan Windows sampai layanannya dimuat ulang.</p>
+            </div>
             <div class="comingSoon">
               <div class="setLabel">Segera hadir</div>
-              <div class="soonRow">
-                <span class="soonName">Mode Senyap <span class="mgPill">Segera hadir</span></span>
-                <span class="soonDesc">Membisukan semua suara dan notifikasi untuk sementara.</span>
-              </div>
               <div class="soonRow">
                 <span class="soonName">Kunci Aplikasi PIN <span class="mgPill">Segera hadir</span></span>
                 <span class="soonDesc">Mengunci aplikasi dengan PIN.</span>

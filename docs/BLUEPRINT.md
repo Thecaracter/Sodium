@@ -1138,3 +1138,113 @@ Cakupan yang disadari (dari riset, sudah diterima Agung):
 Laci unduhan pada Panel Unduhan (v0.13.0) akan mewarisi
 perilaku klik-luar ini sejak awal lewat jalur penutup
 yang sama (`closePanels`).
+
+## 25. Catatan v0.13.0 (29 Nov 2026) — Mode Senyap global + Jadwal Tenang
+
+Paket Opsi B dari riset UI Mode Senyap
+(`riset-ui-mode-senyap-2026-11-29.md`, 9 keputusan):
+saklar senyap global yang menenangkan semua layanan
+tanpa menghilangkan apa pun.
+
+Mekanisme:
+
+- **Satu-satunya perubahan Rust pada jalur notifikasi**:
+  flag `AppState.global_mute` dicek handler izin di
+  `create_service_webview` SEBELUM peta `notif_policy` —
+  selama senyap efektif, setiap permintaan
+  `PermissionKind::Notifications` dijawab `Deny`.
+  Kebijakan per layanan tidak pernah ditulis oleh fitur
+  ini, jadi senyap berakhir = jawaban lama berlaku lagi
+  persis. Handler membaca flag pada setiap permintaan,
+  sehingga perubahan juga mencapai webview yang sudah
+  hidup — untuk permintaan berikutnya.
+- **Model dimiliki UI, dievaluasi UI, didorong ke Rust.**
+  Satu nilai JSON di kunci config `sodium.mute` (masuk
+  CFG_KEYS, jadi ikut config.json + ekspor/impor):
+  `{ manualUntil, manualOn, schedOn, schedStart,
+  schedEnd, schedDays, schedCustom }`. UI menghitung
+  keadaan efektif (manual aktif ATAU jadwal aktif) dan
+  memanggil command baru `set_global_mute(muted)` saat
+  start (lewat `resyncMute`, sesudah config.json
+  diterapkan), setiap perubahan setelan, dan pada tik
+  evaluasi 30 detik — agar batas jadwal dan kedaluwarsa
+  durasi tepat waktu. Rust hanya memegang bool-nya.
+- **Durasi manual ala Slack**: 30 menit · 1 jam · 2 jam ·
+  Sampai besok pagi (07.00, kemunculan 07.00 berikutnya)
+  · Sampai dimatikan. Yang berdurasi disimpan sebagai cap
+  waktu berakhir (`manualUntil`), jadi selamat dari
+  mulai-ulang dan cukup dievaluasi ulang saat boot.
+- **Jadwal Tenang**: satu jendela berulang, jam
+  mulai–selesai boleh lintas tengah malam (jendela
+  diperiksa dari tanggal mulai hari ini dan kemarin;
+  selesai <= mulai berarti lewat tengah malam, mulai ==
+  selesai dibaca 24 jam penuh), pilihan hari Setiap
+  hari / Hari kerja / Akhir pekan / centang hari sendiri
+  (hari yang berlaku adalah hari MULAI jendela).
+  Mematikan senyap manual tidak membatalkan jadwal yang
+  sedang berjalan.
+- **Pencatatan tidak disentuh**: jembatan tetap melapor
+  dan panel notifikasi tetap mencatat selama senyap —
+  tidak ada yang hilang, yang ditahan hanya toast dan
+  penanda.
+- **Lencana disembunyikan, bukan dihapus**: selama
+  senyap efektif, `renderInboxBadge`, `updateBadge` dan
+  render tile tidak menggambar lencana; peta unread dan
+  watermark tetap berjalan, dan lencana muncul lagi apa
+  adanya saat senyap berakhir (ganti keadaan memicu
+  render ulang sidebar).
+
+Rumah & akses cepat:
+
+- **Pengaturan → Umum**: baris "Mode Senyap" di kotak
+  Segera hadir digantikan setGroup beneran (kotak itu
+  kini menyisakan Kunci Aplikasi PIN): baris status yang
+  selalu terbaca ("Senyap sampai 21.30" / "Senyap sampai
+  dimatikan" / "Jadwal Tenang aktif · 22.00–07.00" /
+  "Nonaktif · Jadwal Tenang …"), pemilih durasi +
+  Senyapkan / Akhiri sekarang, sub-bagian Jadwal Tenang
+  (saklar, jam mulai–selesai, pilihan hari + centang
+  hari), dan teks keterangan jujur dari riset. Semua
+  langsung tersimpan, tanpa tombol Simpan.
+- **Tombol bulan sabit di bar atas** (`#muteBtn`,
+  sebelum tombol inbox): membuka `muteMenu` — menu
+  durasi yang sama (anggota `allPanels`, pola menu
+  lonceng), dengan item "Akhiri sekarang" / "Akhiri
+  senyap manual" saat senyap manual aktif. Selama
+  senyap efektif tombol menyala aksen dan tooltip-nya
+  menyebut keadaan ("Mode Senyap — Senyap sampai
+  21.30").
+- **Menu tray**: item `CheckMenuItem` "Mode Senyap"
+  di antara Buka Sodium dan Keluar. Kliknya diteruskan
+  ke UI sebagai event `mute-toggle` (saklar manual
+  Sampai-dimatikan); menu tray dibangun ulang oleh
+  `set_global_mute` setiap keadaan berbalik
+  (`make_tray_menu`), jadi tanda centangnya selalu
+  menunjukkan keadaan efektif terakhir.
+- Tanpa pengecualian per layanan di versi ini (Opsi C
+  riset ditunda).
+
+Batas jujur (tertulis juga di teks keterangan UI):
+
+- **Izin yang sudah terlanjur diberikan tidak bisa
+  ditarik.** WebView2 menyimpan status izin per origin
+  di folder profil layanan; halaman yang sudah diizinkan
+  tidak meminta lagi, dan notifikasi service worker-nya
+  memakai izin tersimpan itu. Layanan semacam itu —
+  WhatsApp contoh utamanya — bisa tetap memunculkan
+  toast selama senyap sampai webview-nya dibuat ulang
+  (layanan ditutup/evict lalu dibuka lagi, atau Sodium
+  dimulai ulang dengan senyap sudah aktif).
+- Toast yang sedang tampil saat senyap dinyalakan tidak
+  ditarik kembali.
+- Suara di dalam halaman (bunyi chat dari halaman yang
+  terbuka, audio/video) adalah audio halaman, bukan
+  notifikasi — di luar cakupan; Sodium tidak punya jalur
+  mute audio per webview.
+- Windows Focus / Do not disturb milik OS adalah
+  lapisan terpisah: tidak dibaca, tidak diubah, boleh
+  aktif bersamaan.
+- Notifikasi service worker murni yang tidak pernah
+  melewati API halaman tetap tidak tercatat di panel
+  (celah lama sejak v0.10.0) — Mode Senyap tidak
+  memperbaikinya dan tidak memperburuknya.
