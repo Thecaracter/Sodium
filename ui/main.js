@@ -71,7 +71,7 @@ const store = {
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -403,6 +403,15 @@ function saveSplitPrefs() {
   localStorage.setItem("sodium.splitRatio", String(splitRatio));
   if (companionId) localStorage.setItem("sodium.splitCompanion", companionId);
   else localStorage.removeItem("sodium.splitCompanion");
+  // The mode itself is persisted too (v0.15.1): before this,
+  // only the ratio and the companion CHOICE were stored, and
+  // boot restore treated a stored choice as "split was on" —
+  // so split always came back at startup even when the user
+  // had explicitly turned it off before quitting. Only the
+  // user-driven paths (enterSplit / exitSplit) write this
+  // flag; a gate collapse mirrors splitOn in memory but must
+  // not rewrite the stored preference.
+  localStorage.setItem("sodium.splitOn", splitOn ? "1" : "0");
   scheduleConfigSave();
 }
 // The main pane's width in logical px for the current window,
@@ -524,6 +533,7 @@ async function enterSplit(restoreCompanion = true) {
   if (!activeId || !splitGateOk || splitOn) return;
   splitOn = true;
   splitPicking = false;
+  saveSplitPrefs();
   refreshSplitBtn();
   try { await invoke("split_enter", { ratio: splitRatio }); } catch { /* gate still rules in Rust */ }
   if (restoreCompanion && companionId) {
@@ -542,6 +552,7 @@ async function exitSplit() {
   if (!splitOn) return;
   splitOn = false;
   splitPicking = false;
+  saveSplitPrefs();
   refreshSplitBtn();
   layoutSplitChrome();
   try { await invoke("split_exit"); } catch { /* nothing to undo */ }
@@ -2512,7 +2523,26 @@ const dlFinalSize = new Map();
 // path -> bool, refreshed lazily when the drawer renders:
 // the stale-row check ("Berkas tidak ditemukan").
 const dlExist = new Map();
-let dlNewDone = false; // the #dlBtn dot: something finished since the drawer was last opened
+// Unseen-completed watermark (v0.15.1), the downloads twin
+// of the inbox's sodium.notifSeenAt: history entries with
+// status "completed" whose time is after dlSeenAt count as
+// unread on the #dlBtn badge; opening the drawer moves the
+// watermark to now and the count clears. The first run of
+// this version seeds the watermark to now, so the existing
+// history does not flood the badge.
+let dlSeenAt = parseInt(localStorage.getItem("sodium.dlSeenAt") || "", 10);
+if (!Number.isFinite(dlSeenAt)) {
+  dlSeenAt = Date.now();
+  localStorage.setItem("sodium.dlSeenAt", String(dlSeenAt));
+}
+function dlUnseenCount() {
+  return downloads.reduce((n, d) => n + ((d.status || "completed") === "completed" && d.time > dlSeenAt ? 1 : 0), 0);
+}
+function markDlSeen() {
+  dlSeenAt = Date.now();
+  localStorage.setItem("sodium.dlSeenAt", String(dlSeenAt));
+  scheduleConfigSave();
+}
 
 function saveDownloads() {
   localStorage.setItem("sodium.downloads", JSON.stringify(downloads.slice(0, 50)));
@@ -2541,8 +2571,11 @@ function hideDlMenu() {
 
 // The #dlBtn dressing: aggregate ring while anything runs
 // (sum of bytes over the downloads whose total is known),
-// a count badge when bytes cannot be aggregated, and the
-// "just finished" dot. Called on every progress event.
+// a count badge for the running set when bytes cannot be
+// aggregated, and — when nothing runs — the same badge
+// showing how many completed downloads are still unseen
+// (v0.15.1, replacing the old "just finished" dot). Called
+// on every progress event.
 function renderDlBtn() {
   let run = 0, got = 0, tot = 0;
   for (const r of runningDownloads.values()) {
@@ -2556,12 +2589,18 @@ function renderDlBtn() {
     count.hidden = true;
     const pct = Math.max(0, Math.min(1, got / tot));
     el("dlRingFill").style.strokeDashoffset = String(100.53 * (1 - pct));
+  } else if (run > 0) {
+    ring.hidden = true;
+    count.hidden = false;
+    count.textContent = String(run);
   } else {
     ring.hidden = true;
-    if (run > 0) { count.hidden = false; count.textContent = String(run); }
-    else count.hidden = true;
+    const unseen = dlUnseenCount();
+    if (unseen > 0) {
+      count.hidden = false;
+      count.textContent = unseen > 99 ? "99+" : String(unseen);
+    } else count.hidden = true;
   }
-  el("dlDot").hidden = !dlNewDone;
 }
 
 // The top-bar pill follows the running set: one download
@@ -2599,7 +2638,6 @@ window.__TAURI__.event.listen("download-finished", (e) => {
     });
     saveDownloads();
     if (sourceId === "sodium-update") { installerPath = String(path); refreshUpdateButtons(); }
-    else dlNewDone = true;
     showToast("Tersimpan: " + path, path);
     // A running row for this path is done either way; the
     // observer's own "completed" may land a beat later and
@@ -2647,7 +2685,6 @@ window.__TAURI__.event.listen("download-progress", (e) => {
         size: null, reason: p.reason || "",
       });
       saveDownloads();
-      dlNewDone = true;
     }
   } else {
     runningDownloads.set(p.id, {
@@ -2800,7 +2837,9 @@ function renderDownloads() {
 
 el("dlBtn").addEventListener("click", () => {
   if (!dlPanel.hidden) { closePanels(); return; }
-  dlNewDone = false;
+  // Opening the drawer marks every completed download as
+  // seen (v0.15.1): the badge count clears.
+  markDlSeen();
   renderDlBtn();
   renderDownloads();
   refreshDlExistence();
@@ -3389,7 +3428,8 @@ el("lockForgot").addEventListener("click", () => {
 // configured or the app is already locked.
 window.__TAURI__.event.listen("lock-app", () => { lockApp(); });
 
-// Pengaturan → Umum: the lock controls. Painted from the Rust
+// Pengaturan → Keamanan: the lock controls (moved out of
+// Umum in v0.15.1). Painted from the Rust
 // credential state on every Settings paint; the PIN form is
 // one inline form reused by setup / change / disable / hello
 // (each mode shows only the fields it needs).
@@ -4184,6 +4224,7 @@ async function applyImport(snap) {
   applyIconSize();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
+  renderDlBtn();
   el("showNamesToggle").checked = showNames;
   el("maxAlive").value = localStorage.getItem("sodium.maxAlive") || "1";
 
@@ -4346,6 +4387,7 @@ async function init() {
   // push the effective bool before any webview exists.
   resyncMute();
   render();
+  renderDlBtn();
 
   // App lock gate (v0.15.0): if a PIN credential exists, the
   // app starts locked — lock screen up, services hidden —
@@ -4380,11 +4422,15 @@ async function init() {
       const lastId = localStorage.getItem("sodium.lastActive");
       const last = services.find(s => s.id === lastId);
       if (last && !disabled.has(last.id)) await switchTo(last);
-      // Split view restore: the ratio and companion choice are
-      // persisted, but the mode itself only comes back when the
-      // gate passes right now (enterSplit checks) and the stored
+      // Split view restore: the mode only comes back when it
+      // was still ON when Sodium was last closed — the
+      // persisted sodium.splitOn flag (v0.15.1) decides, not
+      // the mere existence of a stored companion (the choice
+      // is kept across exits on purpose, so re-entering split
+      // restores the same companion). enterSplit additionally
+      // checks the gate right now and that the stored
       // companion is still usable next to the restored main.
-      await enterSplit();
+      if (localStorage.getItem("sodium.splitOn") === "1") await enterSplit();
     }
   };
   if (appLocked) deferredRestore = restoreSession;

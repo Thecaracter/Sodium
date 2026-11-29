@@ -110,20 +110,19 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .dlMeta{font-size:11px;color:var(--muted);margin-top:2px}
 .dlEmpty{font-size:13px;color:var(--muted);padding:8px 0}
 /* Downloads drawer (v0.14.0): #dlBtn carries an aggregate
-   progress ring while downloads run (Chrome's pattern), a
-   count badge when the totals are unknown, and a "just
-   finished" dot that lives until the drawer is opened
-   (Firefox's glow, as a dot). The ring is an SVG circle
-   overlaid on the button, rotated so progress starts at
-   the top; JS drives stroke-dashoffset. */
+   progress ring while downloads run (Chrome's pattern) and
+   a count badge (#dlCount, the inbox badge's style) — the
+   running count when the totals are unknown, otherwise
+   (v0.15.1) the number of completed downloads not yet seen
+   in the drawer. The ring is an SVG circle overlaid on the
+   button, rotated so progress starts at the top; JS drives
+   stroke-dashoffset. */
 #dlBtn{position:relative}
 .dlRing{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) rotate(-90deg);pointer-events:none}
 .dlRing[hidden]{display:none}
 .dlRing circle{fill:none;stroke-width:2.5}
 .dlRingTrack{stroke:var(--border-strong)}
 .dlRingFill{stroke:var(--accent);stroke-linecap:round;stroke-dasharray:100.53;stroke-dashoffset:100.53}
-.dlDot{position:absolute;top:-2px;right:-2px;width:9px;height:9px;border-radius:50%;background:var(--badge);pointer-events:none}
-.dlDot[hidden]{display:none}
 /* Running rows stack name / meta / bar / actions; history
    rows keep the horizontal .dlRow shape. */
 .dlRowCol{flex-direction:column;align-items:stretch;gap:7px}

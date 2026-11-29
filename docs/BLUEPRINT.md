@@ -1629,3 +1629,71 @@ Aplikasi PIN di Pengaturan → Umum digantikan kontrol asli.
   (satu lagi fn-pointer tanpa tangkapan); tidak ada trait
   privat lain dan tidak ada tipe non-Send lain yang
   tertangkap.
+
+## 29. Catatan v0.15.1 (29 Nov 2026) — Seksi Keamanan, bug restore split, lencana angka unduhan
+
+Tiga masukan Agung dari pemakaian v0.15.0. Patch:
+penyempurnaan + perbaikan, tanpa kemampuan baru.
+
+- **Kunci Aplikasi pindah ke seksi Keamanan.** Blok
+  `lockGroup` utuh (saklar PIN, Ubah PIN, Kunci sekarang,
+  auto-lock, baris Windows Hello, formulir PIN, teks
+  keterangan jujur, petunjuk lupa PIN) dipindah dari
+  Pengaturan → Umum ke seksi baru **Keamanan**, sesudah
+  Umum, berikon gembok (perisai sudah milik Adblock).
+  Mode Senyap tetap di Umum. Murni pemindahan rumah:
+  mekanisme ganti seksi memang generik (nav + panel
+  dicocokkan lewat `data-section`), jadi yang berubah
+  hanya HTML — nav baru `setTab-keamanan`, panel baru
+  `secKeamanan` — plus teks layar kunci yang kini menunjuk
+  "Pengaturan → Keamanan". Semua id kontrol tidak berubah
+  dan logika kunci tidak disentuh.
+- **Bug: split view selalu hidup lagi saat aplikasi
+  dibuka.** Akar masalahnya di persistensi UI
+  (`ui/main.js`): yang tersimpan hanya `sodium.splitRatio`
+  dan `sodium.splitCompanion` — yaitu *pilihan pendamping*,
+  bukan *modenya*. `exitSplit()` memang sengaja
+  mempertahankan pilihan pendamping (supaya masuk split
+  lagi mengembalikan pendamping yang sama), tetapi
+  restore boot (`restoreSession`) memanggil
+  `enterSplit()` tanpa syarat, dan `enterSplit` menafsirkan
+  adanya pendamping tersimpan sebagai "split sedang
+  menyala". Akibatnya keadaan "split dimatikan sebelum
+  keluar" tidak bisa dibedakan dari "split menyala saat
+  keluar" — sekali pendamping pernah dipilih, split selalu
+  kembali setiap start. Sisi Rust tidak ikut bersalah:
+  `AppState.split_mode`/`companion` murni memori dan mulai
+  mati setiap start; satu-satunya sumber restore adalah
+  UI. Perbaikan: mode kini disimpan eksplisit sebagai
+  `sodium.splitOn` (masuk `CFG_KEYS`, ikut cermin
+  config.json), ditulis hanya oleh jalur yang digerakkan
+  pengguna — `enterSplit()` menulis "1", `exitSplit()`
+  menulis "0" (keduanya lewat `saveSplitPrefs`). Restore
+  boot hanya memanggil `enterSplit()` bila bendera itu
+  "1". Runtuhnya gerbang split (monitor/jendela mengecil)
+  hanya mencerminkan `splitOn` di memori dan TIDAK menulis
+  bendera — preferensi pengguna tidak boleh terhapus oleh
+  keadaan lingkungan sesaat; gerbang yang gagal saat boot
+  juga membiarkan bendera tetap "1" untuk start berikutnya.
+  Migrasi: bendera belum ada = split dianggap mati (itulah
+  keadaan yang dilaporkan rusak); sekali pengguna masuk/
+  keluar split, bendera mulai tercatat.
+- **Lencana angka pada tombol unduhan.** Titik "baru
+  selesai" (#dlDot, v0.14.0) diganti angka jumlah unduhan
+  **Selesai yang belum dilihat**, meniru pola lencana
+  inbox: watermark persisten `sodium.dlSeenAt` (masuk
+  `CFG_KEYS`) dan angka = entri riwayat berstatus
+  `completed` (entri lama tanpa status terbaca completed)
+  dengan `time` sesudah watermark. Membuka laci unduhan
+  memanggil `markDlSeen()` — watermark maju ke sekarang
+  dan angka hilang. Elemennya memakai `#dlCount` yang
+  sudah ada (kelas `inboxBadge`, gaya sama persis dengan
+  lencana notifikasi): saat unduhan berjalan ia tetap
+  menampilkan hitungan berjalan bila total byte tak bisa
+  diagregat, dan cincin progres agregat tidak berubah;
+  angka belum-dilihat tampil saat tidak ada unduhan
+  berjalan (cap "99+"). Watermark yang belum pernah ada
+  diinisialisasi ke waktu sekarang pada jalan pertama
+  versi ini, supaya riwayat lama tidak membanjiri lencana.
+  Entri gagal/dibatalkan tidak ikut dihitung — yang dihitung
+  hanya hasil unduhan yang selesai.
