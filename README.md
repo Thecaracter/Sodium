@@ -57,8 +57,17 @@ Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.0
 ![Pemilih layanan](docs/screenshots/picker.png)
 *Pemilih layanan — layanan populer sekali klik, plus custom URL.*
 
-![Menu klik kanan layanan](docs/screenshots/context-menu.png)
-*Menu klik kanan — pin, nonaktifkan, atau kelola layanan.*
+![Split view](docs/screenshots/split-view.png)
+*Split view — dua layanan berdampingan dalam satu jendela.*
+
+![Pengaturan layanan](docs/screenshots/settings-layanan.png)
+*Pengaturan → Layanan — semua layanan terdaftar, tersusun per kelompok, lengkap dengan status pin dan nonaktif.*
+
+![Panel unduhan](docs/screenshots/downloads-drawer.png)
+*Panel Unduhan — riwayat unduhan berkepala hari, dengan tombol Buka file dan Buka folder.*
+
+![Pengaturan keamanan](docs/screenshots/settings-keamanan.png)
+*Pengaturan → Keamanan — kunci aplikasi dengan PIN dan Windows Hello, dengan penjelasan batasnya yang jujur.*
 
 ## Cara pasang
 
