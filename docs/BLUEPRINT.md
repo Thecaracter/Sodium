@@ -1380,3 +1380,22 @@ Batas jujur:
 - Progres adalah jalur pengamat baru di atas COM
   tingkat rendah — sekelas jembatan v0.10.0, perlu uji
   unduhan nyata per jenis layanan.
+
+Perbaikan compile (build branch pertama v0.14.0 GAGAL,
+E0133): semua metode antarmuka pada binding
+webview2-com 0.39 adalah `unsafe fn`, jadi setiap
+panggilan COM pengamat wajib di dalam blok `unsafe`
+sempit — pola yang sama dengan handler unduhan wry
+0.57.3 (di sana konteksnya `unsafe fn`, di sini
+per-panggilan). Satu titik lolos saat penulisan
+pertama: `args.DownloadOperation()` di handler
+`DownloadStarting` pada `attach_download_observer`.
+Audit menyeluruh sesudahnya memastikan titik lain
+sudah terbungkus semua: `CoreWebView2()`,
+`add_DownloadStarting`, `add_BytesReceivedChanged`,
+`add_StateChanged`, pembacaan `State` /
+`InterruptReason` / `CanResume` / `BytesReceived` /
+`TotalBytesToReceive` / `ResultFilePath` (satu blok
+di `emit_download_progress`), `Cancel` / `Pause` /
+`Resume` pada command unduhan, dan `ShellExecuteW`
+pada `open_file`. Versi tetap 0.14.0.

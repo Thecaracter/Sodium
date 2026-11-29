@@ -1084,7 +1084,7 @@ fn attach_download_observer(app: &tauri::AppHandle, wv: &tauri::Webview, source:
             let Some(args) = args else {
                 return Ok(());
             };
-            let op = args.DownloadOperation()?;
+            let op = unsafe { args.DownloadOperation() }?;
             register_download(&handler_app, &handler_source, op);
             Ok(())
         }));
