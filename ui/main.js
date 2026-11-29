@@ -649,6 +649,8 @@ const inboxPanel = el("inboxPanel");
 // parent panel and is shown / hidden by hand (hideInboxMenu),
 // so the panel machinery never tears the drawer down under it.
 const inboxMenu = el("inboxMenu");
+// Same for the downloads drawer's ⋯ menu (v0.14.0).
+const dlMenu = el("dlMenu");
 const updatePanel = el("updatePanel");
 const quickPanel = el("quickPanel");
 const groupPanel = el("groupPanel");
@@ -680,25 +682,29 @@ async function openPanel(panel) {
   if (panel !== permPanel) savePermChoices();
   hideGroupMenu();
   hideInboxMenu();
+  hideDlMenu();
   panelSeq++;
   lastFocus = document.activeElement;
   for (const p of allPanels) { p.hidden = true; p.classList.remove("closing"); }
   // Only the modal popups (picker / Kelola / right-click menu,
   // class "picker") get the dimmed backdrop.
   el("scrim").hidden = !panel.classList.contains("picker");
-  if (panel === inboxPanel) {
-    // The notification drawer (v0.11.1) does NOT hide the
-    // services: Rust shrinks the active service by the drawer
-    // width (push), or parks the split companion (overlay).
-    inboxOpen = true;
-    await invoke("set_inbox_open", { open: true }).catch(() => {});
+  if (panel === inboxPanel || panel === dlPanel) {
+    // A right-side drawer (v0.11.1 notifications; v0.14.0
+    // downloads) does NOT hide the services: Rust shrinks
+    // the active service by the drawer width (push), or
+    // parks the split companion (overlay). One shared Rust
+    // flag (set_drawer_open) serves both drawers — the
+    // panel machinery never shows two at once.
+    drawerOpen = true;
+    await invoke("set_drawer_open", { open: true }).catch(() => {});
   } else {
     // Any other panel taking over ends the drawer's push:
     // restore the service rect first, so the Rust flag can
     // never outlive the drawer.
-    if (inboxOpen) {
-      inboxOpen = false;
-      await invoke("set_inbox_open", { open: false }).catch(() => {});
+    if (drawerOpen) {
+      drawerOpen = false;
+      await invoke("set_drawer_open", { open: false }).catch(() => {});
     }
     await invoke("set_services_visible", { visible: false });
   }
@@ -713,6 +719,7 @@ async function closePanels() {
   savePermChoices();
   hideGroupMenu();
   hideInboxMenu();
+  hideDlMenu();
   const open = allPanels.filter(p => !p.hidden);
   const seq = ++panelSeq;
   if (open.length) {
@@ -723,13 +730,13 @@ async function closePanels() {
     for (const p of open) { p.hidden = true; p.classList.remove("closing"); }
   }
   el("scrim").hidden = true;
-  // Restore the service rect the notification drawer pushed
-  // (v0.11.1) — after the exit beat, so the shrinking service
-  // cannot cover the drawer while it slides out. When the
-  // drawer was not open this is skipped entirely.
-  if (inboxOpen) {
-    inboxOpen = false;
-    await invoke("set_inbox_open", { open: false }).catch(() => {});
+  // Restore the service rect a drawer pushed (v0.11.1) —
+  // after the exit beat, so the shrinking service cannot
+  // cover the drawer while it slides out. When no drawer
+  // was open this is skipped entirely.
+  if (drawerOpen) {
+    drawerOpen = false;
+    await invoke("set_drawer_open", { open: false }).catch(() => {});
   }
   await invoke("set_services_visible", { visible: true });
   if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
@@ -750,6 +757,8 @@ document.addEventListener("click", (e) => {
   // it) dismisses the menu only — the drawer itself is judged
   // by the panel logic below.
   if (!inboxMenu.hidden && !path.includes(inboxMenu) && !path.includes(el("inboxMenuBtn"))) hideInboxMenu();
+  // The downloads drawer's ⋯ menu gets the same treatment.
+  if (!dlMenu.hidden && !path.includes(dlMenu) && !path.includes(el("dlMenuBtn"))) hideDlMenu();
   if (!groupMenu.hidden) {
     if (path.includes(groupMenu)) return;
     hideGroupMenu();
@@ -2447,10 +2456,48 @@ function showToast(text, title) {
   }, 4500);
 }
 
+// Downloads drawer (v0.14.0): the old centred .picker
+// history panel became a right-side .drawer on the
+// notification drawer's machinery (push in single mode,
+// overlay in split, outside clicks close it the same way),
+// and the rows are live now. Rust's download observer
+// (attach_download_observer) subscribes to each WebView2
+// DownloadOperation and streams "download-progress" —
+// the Tauri handler underneath still owns the Save As
+// dialog and the final path, and its download-finished
+// event still writes the completed history entries (and
+// drives the update-installer flow). The observer owns
+// everything else: running rows, pause / resume / cancel,
+// and the failed / cancelled history entries.
+//
+// History stays where it always was — localStorage
+// ["sodium.downloads"], newest first, capped at 50 — with
+// the entry shape extended by status / size / reason.
+// Entries written before v0.14.0 have no status and read
+// as "completed". Update-installer downloads (source
+// "sodium-update") never enter this drawer: they keep
+// their own updater flow, exactly as before.
 let downloads = [];
 try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
 let activeDownloads = 0;
 let installerPath = ""; // set when an update installer finishes downloading
+
+// Live downloads by observer id, newest last. A row lives
+// here while it can still change: downloading, paused, or
+// interrupted-but-resumable. Terminal states move the row
+// to history (completed via download-finished, failed /
+// cancelled via the observer) or drop it (a download the
+// user backed out of at the Save As dialog never had a row
+// and leaves no trace — the pre-v0.14.0 behaviour).
+const runningDownloads = new Map();
+// Final byte counts by path, so the completed history
+// entry can carry a size whichever of the two finish
+// signals (observer / Tauri) lands second.
+const dlFinalSize = new Map();
+// path -> bool, refreshed lazily when the drawer renders:
+// the stale-row check ("Berkas tidak ditemukan").
+const dlExist = new Map();
+let dlNewDone = false; // the #dlBtn dot: something finished since the drawer was last opened
 
 function saveDownloads() {
   localStorage.setItem("sodium.downloads", JSON.stringify(downloads.slice(0, 50)));
@@ -2462,6 +2509,60 @@ function sourceName(sourceId) {
   if (sourceId === "sodium-update") return "Update Sodium";
   const s = services.find(x => x.id === sourceId);
   return s ? s.name : sourceId;
+}
+
+function fmtBytes(n) {
+  if (typeof n !== "number" || n < 0) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toLocaleString("id-ID", { maximumFractionDigits: 1 }) + " KB";
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toLocaleString("id-ID", { maximumFractionDigits: 1 }) + " MB";
+  return (n / (1024 * 1024 * 1024)).toLocaleString("id-ID", { maximumFractionDigits: 2 }) + " GB";
+}
+
+function hideDlMenu() {
+  dlMenu.hidden = true;
+  el("dlMenuBtn").setAttribute("aria-expanded", "false");
+}
+
+// The #dlBtn dressing: aggregate ring while anything runs
+// (sum of bytes over the downloads whose total is known),
+// a count badge when bytes cannot be aggregated, and the
+// "just finished" dot. Called on every progress event.
+function renderDlBtn() {
+  let run = 0, got = 0, tot = 0;
+  for (const r of runningDownloads.values()) {
+    if (r.status === "downloading") run++;
+    if (r.total > 0) { got += r.received; tot += r.total; }
+  }
+  const ring = el("dlRing");
+  const count = el("dlCount");
+  if (tot > 0) {
+    ring.hidden = false;
+    count.hidden = true;
+    const pct = Math.max(0, Math.min(1, got / tot));
+    el("dlRingFill").style.strokeDashoffset = String(100.53 * (1 - pct));
+  } else {
+    ring.hidden = true;
+    if (run > 0) { count.hidden = false; count.textContent = String(run); }
+    else count.hidden = true;
+  }
+  el("dlDot").hidden = !dlNewDone;
+}
+
+// The top-bar pill follows the running set: one download
+// shows its name and percent, several collapse to a count
+// with the aggregate percent. (The pill's show/hide still
+// rides the Tauri start/finish counter below.)
+function renderDlPill() {
+  if (activeDownloads === 0) return;
+  const pill = el("dlPill");
+  const rows = [...runningDownloads.values()].filter(r => r.status === "downloading");
+  let got = 0, tot = 0;
+  for (const r of rows) if (r.total > 0) { got += r.received; tot += r.total; }
+  const pct = tot > 0 ? " — " + Math.floor((got / tot) * 100) + "%" : "";
+  if (rows.length === 1) pill.textContent = "Mengunduh: " + (rows[0].name || "file") + pct;
+  else if (rows.length > 1) pill.textContent = rows.length + " unduhan berjalan" + pct;
+  pill.hidden = false;
 }
 
 window.__TAURI__.event.listen("download-started", (e) => {
@@ -2477,50 +2578,239 @@ window.__TAURI__.event.listen("download-finished", (e) => {
   if (activeDownloads === 0) el("dlPill").hidden = true;
   if (success && path) {
     const name = String(path).split(/[\\/]/).pop();
-    downloads.unshift({ name, path: String(path), source: sourceId || "", time: Date.now() });
+    downloads.unshift({
+      name, path: String(path), source: sourceId || "", time: Date.now(),
+      status: "completed", size: dlFinalSize.get(String(path)) ?? null,
+    });
     saveDownloads();
     if (sourceId === "sodium-update") { installerPath = String(path); refreshUpdateButtons(); }
+    else dlNewDone = true;
     showToast("Tersimpan: " + path, path);
+    // A running row for this path is done either way; the
+    // observer's own "completed" may land a beat later and
+    // finds nothing to do.
+    for (const [id, r] of runningDownloads) {
+      if (r.path === String(path)) runningDownloads.delete(id);
+    }
+    renderDlBtn();
     if (!dlPanel.hidden) renderDownloads();
   } else if (!success) {
     showToast("Unduhan gagal atau dibatalkan.");
   }
 });
 
+// Progress stream from Rust's observer. Terminal states:
+// completed just retires the running row (history belongs
+// to download-finished above); cancelled / interrupted
+// write their history row here — but only for a download
+// that actually had a row, so backing out of the Save As
+// dialog leaves no trace.
+window.__TAURI__.event.listen("download-progress", (e) => {
+  const p = e.payload || {};
+  if (!p.id || p.source === "sodium-update") return;
+  const prev = runningDownloads.get(p.id);
+  const now = Date.now();
+  const speed = prev && now > prev.at && p.received >= prev.received
+    ? (p.received - prev.received) / ((now - prev.at) / 1000)
+    : (prev ? prev.speed : 0);
+  if (p.status === "completed") {
+    if (p.path) {
+      dlFinalSize.set(String(p.path), p.received);
+      // If download-finished already wrote the history
+      // entry (it carries no size of its own), patch it in.
+      const entry = downloads.find(d => d.path === String(p.path) && (d.status || "completed") === "completed" && !d.size);
+      if (entry) { entry.size = p.received; saveDownloads(); }
+    }
+    runningDownloads.delete(p.id);
+  } else if (p.status === "cancelled" || (p.status === "interrupted" && !p.can_resume)) {
+    runningDownloads.delete(p.id);
+    if (prev) {
+      downloads.unshift({
+        name: p.name || prev.name || "file", path: p.path || prev.path || "",
+        source: p.source || "", time: now,
+        status: p.status === "cancelled" ? "cancelled" : "failed",
+        size: null, reason: p.reason || "",
+      });
+      saveDownloads();
+      dlNewDone = true;
+    }
+  } else {
+    runningDownloads.set(p.id, {
+      id: p.id, source: p.source || "", name: p.name || (prev && prev.name) || "file",
+      path: p.path || (prev && prev.path) || "", received: p.received || 0,
+      total: typeof p.total === "number" ? p.total : -1,
+      status: p.status, canResume: !!p.can_resume, reason: p.reason || "",
+      speed, at: now,
+    });
+  }
+  renderDlBtn();
+  renderDlPill();
+  if (!dlPanel.hidden) renderDownloads();
+});
+
+async function refreshDlExistence() {
+  const paths = [...new Set(downloads.map(d => d.path).filter(Boolean))];
+  if (!paths.length) return;
+  const res = await invoke("files_exist", { paths }).catch(() => null);
+  if (!Array.isArray(res)) return;
+  let changed = false;
+  paths.forEach((p, i) => {
+    if (dlExist.get(p) !== res[i]) { dlExist.set(p, res[i]); changed = true; }
+  });
+  if (changed && !dlPanel.hidden) renderDownloads();
+}
+
+function dlActBtn(label, fn) {
+  const b = document.createElement("button");
+  b.className = "dlActBtn";
+  b.textContent = label;
+  b.addEventListener("click", fn);
+  return b;
+}
+
 function renderDownloads() {
   const list = el("dlList");
   list.innerHTML = "";
-  if (!downloads.length) {
+  const running = [...runningDownloads.values()].reverse();
+  if (!running.length && !downloads.length) {
     const d = document.createElement("div");
     d.className = "dlEmpty";
     d.textContent = "Belum ada unduhan.";
     list.appendChild(d);
     return;
   }
+  if (running.length) {
+    const h = document.createElement("div");
+    h.className = "inboxGroupHead";
+    h.textContent = "Sedang berjalan";
+    list.appendChild(h);
+    for (const r of running) {
+      const row = document.createElement("div");
+      row.className = "dlRow dlRowCol";
+      const info = document.createElement("div");
+      info.className = "dlInfo";
+      const name = document.createElement("div");
+      name.className = "dlName";
+      name.textContent = r.name;
+      if (r.path) name.title = r.path;
+      const meta = document.createElement("div");
+      meta.className = "dlMeta";
+      const src = sourceName(r.source);
+      if (r.status === "paused") meta.textContent = src + " · Dijeda · " + fmtBytes(r.received) + " terunduh";
+      else if (r.status === "interrupted") meta.textContent = src + " · Terputus" + (r.reason ? " — " + r.reason : "") + " · " + fmtBytes(r.received) + " terunduh";
+      else if (r.total > 0) {
+        meta.textContent = src + " · " + fmtBytes(r.received) + " dari " + fmtBytes(r.total)
+          + (r.speed > 0 ? " · " + fmtBytes(Math.round(r.speed)) + "/dtk" : "");
+      } else {
+        meta.textContent = src + " · " + fmtBytes(r.received) + " terunduh";
+      }
+      info.append(name, meta);
+      const bar = document.createElement("div");
+      bar.className = "dlBar";
+      const fill = document.createElement("div");
+      fill.className = "dlBarFill";
+      if (r.status === "downloading" && r.total > 0) {
+        fill.style.width = Math.max(0, Math.min(100, (r.received / r.total) * 100)) + "%";
+      } else if (r.status === "downloading") {
+        fill.classList.add("indet");
+      } else {
+        // Paused / interrupted: the bar freezes where it was.
+        fill.style.width = r.total > 0 ? Math.max(0, Math.min(100, (r.received / r.total) * 100)) + "%" : "0%";
+      }
+      bar.appendChild(fill);
+      const acts = document.createElement("div");
+      acts.className = "dlActs";
+      if (r.status === "downloading") {
+        acts.appendChild(dlActBtn("Jeda", () => invoke("download_pause", { id: r.id }).catch(() => {})));
+      }
+      if ((r.status === "paused" || r.status === "interrupted") && r.canResume) {
+        acts.appendChild(dlActBtn("Lanjut", () => invoke("download_resume", { id: r.id }).catch(() => {})));
+      }
+      acts.appendChild(dlActBtn("Batal", () => invoke("download_cancel", { id: r.id }).catch(() => {})));
+      row.append(info, bar, acts);
+      list.appendChild(row);
+    }
+  }
+  // History under day heads, reusing the notification
+  // drawer's grouping helpers (v0.11.1).
+  let lastDay = null;
   for (const d of downloads) {
+    const key = inboxDayKey(d.time);
+    if (key !== lastDay) {
+      lastDay = key;
+      const h = document.createElement("div");
+      h.className = "inboxGroupHead";
+      h.textContent = inboxDayLabel(d.time);
+      list.appendChild(h);
+    }
+    const status = d.status || "completed";
+    const missing = d.path ? dlExist.get(d.path) === false : false;
     const row = document.createElement("div");
-    row.className = "dlRow";
+    row.className = "dlRow" + (missing ? " stale" : "");
     const info = document.createElement("div");
     info.className = "dlInfo";
     const name = document.createElement("div");
     name.className = "dlName";
     name.textContent = d.name;
-    name.title = d.path;
+    if (d.path) name.title = d.path;
     const meta = document.createElement("div");
     meta.className = "dlMeta";
-    meta.textContent = sourceName(d.source) + " · " + new Date(d.time).toLocaleString("id-ID");
+    let metaText = sourceName(d.source)
+      + (d.size ? " · " + fmtBytes(d.size) : "")
+      + " · " + new Date(d.time).toLocaleString("id-ID");
+    if (status === "failed") metaText += " · Gagal" + (d.reason ? " — " + d.reason : "");
+    if (status === "cancelled") metaText += " · Dibatalkan";
+    if (missing) metaText += " · Berkas tidak ditemukan";
+    meta.textContent = metaText;
+    if (status === "failed") meta.classList.add("dlStatusFail");
     info.append(name, meta);
-    const btn = document.createElement("button");
-    btn.className = "btnGhost";
-    btn.textContent = "Buka folder";
-    btn.addEventListener("click", () => invoke("reveal_file", { path: d.path }).catch(() => {}));
-    row.append(info, btn);
+    const acts = document.createElement("div");
+    acts.className = "dlActs";
+    if (status === "completed" && !missing) {
+      const open = dlActBtn("Buka file", () => invoke("open_file", { path: d.path }).catch(() => {}));
+      const folder = dlActBtn("Buka folder", () => invoke("reveal_file", { path: d.path }).catch(() => {}));
+      acts.append(open, folder);
+    } else if (status === "failed" && d.path && !missing) {
+      acts.appendChild(dlActBtn("Buka folder", () => invoke("reveal_file", { path: d.path }).catch(() => {})));
+    }
+    acts.appendChild(dlActBtn("Hapus", () => {
+      downloads = downloads.filter(x => x !== d);
+      saveDownloads();
+      renderDownloads();
+    }));
+    row.append(info, acts);
     list.appendChild(row);
   }
 }
 
-el("dlBtn").addEventListener("click", () => { renderDownloads(); openPanel(dlPanel); });
+el("dlBtn").addEventListener("click", () => {
+  if (!dlPanel.hidden) { closePanels(); return; }
+  dlNewDone = false;
+  renderDlBtn();
+  renderDownloads();
+  refreshDlExistence();
+  openPanel(dlPanel);
+});
 el("dlClose").addEventListener("click", closePanels);
+el("dlMenuBtn").addEventListener("click", () => {
+  const show = dlMenu.hidden;
+  if (show) {
+    dlMenu.hidden = false;
+    el("dlMenuBtn").setAttribute("aria-expanded", "true");
+  } else {
+    hideDlMenu();
+  }
+});
+// "Bersihkan yang selesai": the whole history goes (every
+// entry in it is finished by definition); running downloads
+// are not history and stay untouched.
+el("dlClearDone").addEventListener("click", () => {
+  hideDlMenu();
+  if (!downloads.length) return;
+  downloads = [];
+  saveDownloads();
+  renderDownloads();
+});
 
 // Notification drawer (v0.11.0, Jalur B tahap 2; drawer
 // redesign v0.11.1 after the UI research of 28 Nov): every
@@ -2538,7 +2828,7 @@ el("dlClose").addEventListener("click", closePanels);
 // v0.11.1 shape (the approved research package): the drawer
 // PUSHES the active service in single mode and overlays the
 // right pane in split mode — Rust owns that geometry through
-// set_inbox_open, driven from the shared panel machinery
+// Rust owns that geometry through set_drawer_open, driven from the shared panel machinery
 // (openPanel / closePanels) so every open/close path restores
 // the service rect. Unread entries keep a per-item dot for
 // the whole open session: the set is snapshotted BEFORE the
@@ -2546,7 +2836,7 @@ el("dlClose").addEventListener("click", closePanels);
 // clear immediately while the dots stay until the next open.
 let inboxItems = [];
 let inboxSeenAt = parseInt(localStorage.getItem("sodium.notifSeenAt") || "0", 10) || 0;
-let inboxOpen = false;
+let drawerOpen = false;
 let inboxUnreadSnapshot = new Set();
 
 function hideInboxMenu() {
@@ -2768,25 +3058,26 @@ window.__TAURI__.event.listen("notif-added", (e) => {
   renderInboxBadge(true);
 });
 
-// A pointerdown on a service page while the drawer is open
-// (v0.12.2): the bridge reports the press, Rust gates it on
-// the drawer flag (the page itself never learns the drawer
-// state) and forwards it here. Closing goes through
-// closePanels — the same path as the drawer's X button and
-// Escape — so the service rect the drawer pushed is
-// restored by set_inbox_open(false) exactly as usual.
+// A pointerdown on a service page while a drawer is open
+// (v0.12.2; any drawer since v0.14.0): the bridge reports
+// the press, Rust gates it on the drawer flag (the page
+// itself never learns the drawer state) and forwards it
+// here. Closing goes through closePanels — the same path
+// as the drawer's X button and Escape — so the service
+// rect the drawer pushed is restored by
+// set_drawer_open(false) exactly as usual.
 window.__TAURI__.event.listen("page-pointer", () => {
-  if (inboxOpen) closePanels();
+  if (drawerOpen) closePanels();
 });
 
 invoke("notifications_list").then((list) => {
   inboxItems = Array.isArray(list) ? list : [];
   renderInboxBadge(false);
 }).catch(() => {});
-// A fresh UI always starts with the drawer closed: reset the
-// Rust flag so a UI reload mid-drawer cannot strand the
+// A fresh UI always starts with the drawers closed: reset
+// the Rust flag so a UI reload mid-drawer cannot strand the
 // active service in its shrunken rect (v0.11.1).
-invoke("set_inbox_open", { open: false }).catch(() => {});
+invoke("set_drawer_open", { open: false }).catch(() => {});
 el("reloadBtn").addEventListener("click", () => { invoke("reload_service").catch(() => {}); });
 
 // Bell button (v0.8.5): toggles the notification menu for the

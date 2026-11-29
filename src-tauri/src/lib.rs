@@ -160,22 +160,47 @@ struct AppState {
     /// it so a resize or split change mid-panel cannot flash the
     /// services back over the panel.
     services_hidden: Mutex<bool>,
-    /// Whether the notification drawer is open (v0.11.1). In
-    /// single mode the layout shrinks the active service by the
-    /// drawer's width, so the drawer PUSHES the service instead
-    /// of covering it; in split mode the layout parks the
+    /// Whether a right-side drawer is open (v0.11.1 as
+    /// inbox_open; generalized in v0.14.0 when the downloads
+    /// drawer joined the notification drawer). In single mode
+    /// the layout shrinks the active service by the drawer's
+    /// width, so the drawer PUSHES the service instead of
+    /// covering it; in split mode the layout parks the
     /// companion instead, so the drawer overlays the right pane
     /// without touching the pane geometry. Set only through
-    /// set_inbox_open; the UI calls it on every drawer open /
-    /// close path (the shared panel machinery included) and once
-    /// with `false` at startup, so the flag cannot outlive the
-    /// drawer — a UI reload resets it.
-    inbox_open: Mutex<bool>,
+    /// set_drawer_open; the UI calls it on every drawer open /
+    /// close path (the shared panel machinery included) and
+    /// once with `false` at startup, so the flag cannot outlive
+    /// a drawer — a UI reload resets it. One flag for both
+    /// drawers: the panel machinery never shows two at once.
+    drawer_open: Mutex<bool>,
     /// True while a divider drag session is polling the cursor.
     split_dragging: std::sync::atomic::AtomicBool,
     /// Folder the Save As dialog starts in: the user's Downloads folder
     /// at first, then the last folder a download was saved to.
     download_dir: std::sync::Arc<Mutex<std::path::PathBuf>>,
+    /// Live download operations the v0.14.0 observer is
+    /// tracking, by observer-minted id ("dl-<n>"). The stored
+    /// COM handle is what the Batal / Jeda / Lanjut commands
+    /// call, and an entry's mere presence is the eviction
+    /// protection: a service with an entry naming it as source
+    /// cannot be evicted (the operation dies with its webview).
+    /// Entries leave the map when the download reaches a
+    /// terminal state the user cannot resume from, when the UI
+    /// forgets the row, or when the source webview is destroyed
+    /// (clear_download_state). Paused and resumable-interrupted
+    /// downloads keep their entry — and their protection.
+    dl_ops: Mutex<HashMap<String, DlOp>>,
+    /// Mint for download-observer ids.
+    dl_seq: std::sync::atomic::AtomicU64,
+    /// Labels of webviews whose download observer registration
+    /// actually succeeded (v0.14.0), the download twin of
+    /// bridge_attached: attach_download_observer marks a label
+    /// only when add_DownloadStarting returns Ok, and a
+    /// destroyed webview's label is cleared with the rest of
+    /// its per-webview state, so a re-created webview is
+    /// observed again.
+    dl_observed: Mutex<HashSet<String>>,
     /// The main window, created in the setup hook as a plain `tauri::Window`
     /// (not a WebviewWindow) because only `Window` can host child webviews
     /// via `add_child`.
@@ -219,6 +244,56 @@ const BRIDGE_SCRIPT: &str = include_str!("../../bridge/bridge.js");
 struct BridgeContact {
     count: u64,
     last_ms: u64,
+}
+
+/// One live WebView2 download operation, wrapped so it can
+/// live in AppState (v0.14.0). The handle is only ever
+/// touched from the UI thread: WebView2 event callbacks fire
+/// there, and the download_* commands are synchronous Tauri
+/// commands, which run on the main (event-loop) thread — the
+/// same STA thread that owns every WebView2 object in this
+/// app. That is what makes the Send/Sync impls sound.
+#[cfg(target_os = "windows")]
+struct DlOperation(webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation);
+#[cfg(target_os = "windows")]
+unsafe impl Send for DlOperation {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for DlOperation {}
+#[cfg(not(target_os = "windows"))]
+struct DlOperation;
+#[cfg(not(target_os = "windows"))]
+unsafe impl Send for DlOperation {}
+#[cfg(not(target_os = "windows"))]
+unsafe impl Sync for DlOperation {}
+
+/// One download the v0.14.0 observer is tracking: the live
+/// operation (the Batal / Jeda / Lanjut target), where it
+/// came from (a service id, "link-popup" or "sodium-update"),
+/// and the progress-emit throttle bookkeeping.
+struct DlOp {
+    op: DlOperation,
+    source: String,
+    last_emit_ms: u64,
+    last_received: i64,
+}
+
+/// One progress report for the downloads drawer (v0.14.0),
+/// emitted as "download-progress". `total` is -1 when the
+/// server gave no Content-Length (the UI draws an
+/// indeterminate bar); `status` is one of downloading /
+/// paused / interrupted / completed / cancelled; `reason`
+/// carries a short Indonesian label for interrupted rows.
+#[derive(Clone, serde::Serialize)]
+struct DownloadProgress {
+    id: String,
+    source: String,
+    name: String,
+    path: String,
+    received: i64,
+    total: i64,
+    status: String,
+    can_resume: bool,
+    reason: String,
 }
 
 /// One page notification the bridge script recorded (v0.10.0),
@@ -329,14 +404,16 @@ fn clamp_split_ratio(ratio: f64, content_w: f64) -> f64 {
     main / avail
 }
 
-/// Width of the notification drawer (v0.11.1): mirrors the
-/// CSS `min(380px, 100vw - 108px)` on #inboxPanel, computed
-/// from the window's logical inner width (the UI webview spans
-/// the whole window, so its 100vw is the inner width). The
-/// layout pass shrinks the active service by exactly this much
-/// while the drawer is open, so the HTML drawer and the native
-/// service never overlap.
-fn inbox_drawer_width(window: &tauri::Window) -> f64 {
+/// Width of a right-side drawer (v0.11.1 for the
+/// notification drawer; shared with the downloads drawer
+/// since v0.14.0): mirrors the CSS `min(380px, 100vw -
+/// 108px)` on .drawer, computed from the window's logical
+/// inner width (the UI webview spans the whole window, so
+/// its 100vw is the inner width). The layout pass shrinks
+/// the active service by exactly this much while a drawer
+/// is open, so the HTML drawer and the native service never
+/// overlap.
+fn drawer_width(window: &tauri::Window) -> f64 {
     (380.0f64)
         .min(logical_inner_size(window).width - 108.0)
         .max(0.0)
@@ -352,7 +429,7 @@ fn inbox_drawer_width(window: &tauri::Window) -> f64 {
 /// the UI's companion header strip (v0.9.1, COMPANION_STRIP_H);
 /// while the UI is re-picking a companion (companion_picking)
 /// the current one is parked like any inactive service.
-/// While the notification drawer is open (v0.11.1, inbox_open)
+/// While a right-side drawer is open (v0.11.1, drawer_open)
 /// the single-mode active service shrinks by the drawer's
 /// width (the drawer pushes it), and in split mode the
 /// companion is parked like a re-pick, so the drawer overlays
@@ -367,7 +444,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     let companion = state.companion.lock().unwrap().clone();
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let picking = *state.companion_picking.lock().unwrap();
-    let inbox = *state.inbox_open.lock().unwrap();
+    let drawer = *state.drawer_open.lock().unwrap();
     let blocked = *state.services_hidden.lock().unwrap() || *state.link_open.lock().unwrap();
     let avail = csize.width - DIVIDER_W;
     let main_w = avail * clamp_split_ratio(*state.split_ratio.lock().unwrap(), csize.width);
@@ -380,13 +457,13 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             if split {
                 let _ = wv.set_position(cpos);
                 let _ = wv.set_size(LogicalSize::new(main_w, csize.height));
-            } else if inbox {
-                // The notification drawer pushes the service
+            } else if drawer {
+                // A right-side drawer pushes the service
                 // (v0.11.1): the freed strip on the right is
                 // exactly the drawer's CSS width.
                 let _ = wv.set_position(cpos);
                 let _ = wv.set_size(LogicalSize::new(
-                    (csize.width - inbox_drawer_width(window)).max(0.0),
+                    (csize.width - drawer_width(window)).max(0.0),
                     csize.height,
                 ));
             } else {
@@ -398,7 +475,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             } else {
                 let _ = wv.show();
             }
-        } else if split && !picking && !inbox && Some(label) == companion.as_deref() {
+        } else if split && !picking && !drawer && Some(label) == companion.as_deref() {
             // Below the UI's companion header strip (v0.9.1):
             // the strip owns the top COMPANION_STRIP_H px of
             // the right pane, so the webview starts lower and
@@ -818,6 +895,11 @@ fn create_service_webview(
         .add_child(builder, pos, size)
         .map_err(|e| e.to_string())?;
     attach_bridge(app, &wv, id);
+    // Download observer (v0.14.0): progress for this
+    // webview's downloads, through the same with_webview
+    // channel as the bridge — see attach_download_observer
+    // for the observe-only discipline.
+    attach_download_observer(app, &wv, id);
     Ok(())
 }
 
@@ -924,6 +1006,422 @@ fn ensure_bridge_attached(app: &tauri::AppHandle, state: &AppState, id: &str) {
     }
 }
 
+/// Drop one webview's download-observer state (v0.14.0):
+/// its registration mark (so a re-created webview is
+/// observed again) and every tracked operation that came
+/// from it (their handles aim at a webview that no longer
+/// exists). Called everywhere a webview is destroyed —
+/// eviction, close_service, close_webview, popup close —
+/// next to clear_bridge_state.
+fn clear_download_state(state: &AppState, label: &str, source: &str) {
+    state.dl_observed.lock().unwrap().remove(label);
+    state
+        .dl_ops
+        .lock()
+        .unwrap()
+        .retain(|_, e| e.source != source);
+}
+
+/// Attach the download observer (v0.14.0) to one webview
+/// that carries the Tauri download handler (services, the
+/// link popup, the UI webview itself).
+///
+/// Tauri's DownloadEvent knows only start and finish — no
+/// progress exists anywhere in the Tauri/wry layer — so,
+/// exactly like the bridge, this goes one level down: the
+/// CoreWebView2 behind `with_webview` is cast to
+/// ICoreWebView2_4, which owns add_DownloadStarting, and
+/// every DownloadOperation gets BytesReceivedChanged +
+/// StateChanged subscriptions feeding the downloads drawer.
+///
+/// THE OBSERVER ONLY OBSERVES. wry registers its own
+/// DownloadStarting handler for the Save As flow and alone
+/// decides the final path through SetResultFilePath /
+/// SetHandled / SetCancel on the event args. COM events are
+/// multi-subscriber but the call order between subscribers
+/// is not guaranteed, so this handler must NEVER call those
+/// three methods — the moment it writes, whose write lands
+/// last becomes a race. The authoritative final path keeps
+/// arriving through the existing Tauri download-finished
+/// event; the observer reads ResultFilePath off the
+/// operation only to label its own progress rows.
+#[cfg(target_os = "windows")]
+fn attach_download_observer(app: &tauri::AppHandle, wv: &tauri::Webview, source: &str) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_4};
+    use webview2_com::DownloadStartingEventHandler;
+    use windows::core::Interface;
+
+    let label = wv.label().to_string();
+    {
+        let state = app.state::<AppState>();
+        if !state.dl_observed.lock().unwrap().insert(label.clone()) {
+            return; // already observed
+        }
+    }
+    let app = app.clone();
+    let source = source.to_string();
+    let _ = wv.with_webview(move |platform| {
+        let controller = platform.controller();
+        let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
+            Ok(c) => c,
+            Err(_) => {
+                let state = app.state::<AppState>();
+                state.dl_observed.lock().unwrap().remove(&label);
+                return;
+            }
+        };
+        let core4: ICoreWebView2_4 = match core.cast() {
+            Ok(c) => c,
+            Err(_) => {
+                let state = app.state::<AppState>();
+                state.dl_observed.lock().unwrap().remove(&label);
+                return;
+            }
+        };
+        let handler_app = app.clone();
+        let handler_source = source.clone();
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let op = args.DownloadOperation()?;
+            register_download(&handler_app, &handler_source, op);
+            Ok(())
+        }));
+        let mut token = Default::default();
+        if unsafe { core4.add_DownloadStarting(&handler, &mut token) }.is_err() {
+            // Registration failed: unmark, so a later attach
+            // (or the webview's re-creation) can retry instead
+            // of leaving the observer silently dead.
+            let state = app.state::<AppState>();
+            state.dl_observed.lock().unwrap().remove(&label);
+        }
+    });
+}
+
+/// Sodium ships for Windows only; anywhere else there is
+/// simply no download observer and the drawer keeps the
+/// start/finish behaviour it had before v0.14.0.
+#[cfg(not(target_os = "windows"))]
+fn attach_download_observer(_app: &tauri::AppHandle, _wv: &tauri::Webview, _source: &str) {}
+
+/// Register one freshly started download with the observer
+/// (v0.14.0): mint its id, store the live operation for the
+/// Batal / Jeda / Lanjut commands (and as the eviction
+/// protection marker), and subscribe to its progress and
+/// state events. Terminal bookkeeping lives in the state
+/// handler: completed and user-cancelled entries are
+/// removed at once; paused entries stay (Lanjut needs the
+/// handle); interrupted entries stay only while the server
+/// says the download can resume.
+#[cfg(target_os = "windows")]
+fn register_download(
+    app: &tauri::AppHandle,
+    source: &str,
+    op: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+        COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+    };
+    use webview2_com::{BytesReceivedChangedEventHandler, StateChangedEventHandler};
+    use windows::core::BOOL;
+
+    let id = {
+        let state = app.state::<AppState>();
+        let seq = state
+            .dl_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let id = format!("dl-{seq}");
+        state.dl_ops.lock().unwrap().insert(
+            id.clone(),
+            DlOp {
+                op: DlOperation(op.clone()),
+                source: source.to_string(),
+                last_emit_ms: 0,
+                last_received: -1,
+            },
+        );
+        id
+    };
+
+    let progress_app = app.clone();
+    let progress_id = id.clone();
+    let progress = BytesReceivedChangedEventHandler::create(Box::new(move |sender, _args| {
+        if sender.is_some() {
+            emit_download_progress(&progress_app, &progress_id, false);
+        }
+        Ok(())
+    }));
+    let mut token = Default::default();
+    let _ = unsafe { op.add_BytesReceivedChanged(&progress, &mut token) };
+
+    let state_app = app.clone();
+    let on_state = StateChangedEventHandler::create(Box::new(move |sender, _args| {
+        let Some(op) = sender else {
+            return Ok(());
+        };
+        let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+        if unsafe { op.State(&mut st) }.is_err() {
+            return Ok(());
+        }
+        if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+            emit_download_progress(&state_app, &id, false);
+            return Ok(());
+        }
+        // Every other state is reported at once (forced past
+        // the throttle): the drawer must never sit on a stale
+        // "downloading" row.
+        emit_download_progress(&state_app, &id, true);
+        if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+            remove_dl_op(&state_app, &id);
+            return Ok(());
+        }
+        // INTERRUPTED: why decides what happens to the entry.
+        let mut reason = Default::default();
+        let _ = unsafe { op.InterruptReason(&mut reason) };
+        if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+            // Includes a Save As the user backed out of (wry
+            // cancels the operation from its own handler):
+            // the UI drops those without a history row, as
+            // before v0.14.0.
+            remove_dl_op(&state_app, &id);
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+            // Paused: the entry (and its eviction protection)
+            // stays — Lanjut calls Resume on this very handle.
+        } else {
+            let mut can = BOOL::default();
+            let _ = unsafe { op.CanResume(&mut can) };
+            if !can.as_bool() {
+                // Dead for good: nothing left to call.
+                remove_dl_op(&state_app, &id);
+            }
+        }
+        Ok(())
+    }));
+    let mut token = Default::default();
+    let _ = unsafe { op.add_StateChanged(&on_state, &mut token) };
+}
+
+/// Forget one tracked download (v0.14.0): its operation
+/// handle, its emit bookkeeping and its eviction protection
+/// all end here.
+fn remove_dl_op(app: &tauri::AppHandle, id: &str) {
+    let state = app.state::<AppState>();
+    state.dl_ops.lock().unwrap().remove(id);
+}
+
+/// Short Indonesian label for an interrupt reason (v0.14.0),
+/// shown on failed rows in the downloads drawer. Grouped
+/// coarsely on purpose: the user needs "the network died"
+/// vs "the server refused", not a hex code.
+#[cfg(target_os = "windows")]
+fn dl_reason_label(
+    reason: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+) -> String {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    let text = if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST
+    {
+        "Jaringan bermasalah"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN
+    {
+        "Server menolak akses"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNEXPECTED_RESPONSE
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CROSS_ORIGIN_REDIRECT
+    {
+        "Server bermasalah"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
+        "Ruang disk habis"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
+    {
+        "Akses berkas ditolak"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
+    {
+        "Diblokir pemeriksaan keamanan"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN {
+        "Aplikasi ditutup"
+    } else {
+        "Terputus"
+    };
+    text.to_string()
+}
+
+/// Read one tracked download's operation and report it to
+/// the UI as "download-progress" (v0.14.0). Progress emits
+/// are throttled to ±4/second per download (a byte event can
+/// fire far more often than any bar can move); state changes
+/// pass `force` and always land. The status string is
+/// derived here, from the operation itself — INTERRUPTED +
+/// USER_PAUSED is "paused", INTERRUPTED + USER_CANCELED is
+/// "cancelled", any other interruption is "interrupted".
+#[cfg(target_os = "windows")]
+fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+    };
+    use webview2_com::take_pwstr;
+    use windows::core::{BOOL, PWSTR};
+
+    let state = app.state::<AppState>();
+    let (op, source) = {
+        let map = state.dl_ops.lock().unwrap();
+        match map.get(id) {
+            Some(e) => (e.op.0.clone(), e.source.clone()),
+            None => return,
+        }
+    };
+    let mut received: i64 = 0;
+    let mut total: i64 = -1;
+    let mut st = Default::default();
+    let mut reason = Default::default();
+    let mut can = BOOL::default();
+    let mut raw_path = PWSTR::null();
+    unsafe {
+        let _ = op.BytesReceived(&mut received);
+        let _ = op.TotalBytesToReceive(&mut total);
+        let _ = op.State(&mut st);
+        let _ = op.InterruptReason(&mut reason);
+        let _ = op.CanResume(&mut can);
+        let _ = op.ResultFilePath(&mut raw_path);
+    }
+    let path = take_pwstr(raw_path);
+    let status = if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+        "downloading"
+    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+        "completed"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+        "paused"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+        "cancelled"
+    } else {
+        "interrupted"
+    };
+    let now = unix_ms();
+    {
+        let mut map = state.dl_ops.lock().unwrap();
+        let Some(entry) = map.get_mut(id) else {
+            return;
+        };
+        if !force && now.saturating_sub(entry.last_emit_ms) < 240 && received != total {
+            return; // throttled: nothing the bar would show has changed enough
+        }
+        entry.last_emit_ms = now;
+        entry.last_received = received;
+    }
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let _ = app.emit_to(
+        UI_LABEL,
+        "download-progress",
+        DownloadProgress {
+            id: id.to_string(),
+            source,
+            name,
+            path,
+            received,
+            total,
+            status: status.to_string(),
+            can_resume: can.as_bool(),
+            reason: if status == "interrupted" {
+                dl_reason_label(reason)
+            } else {
+                String::new()
+            },
+        },
+    );
+}
+
+/// Call one method on a tracked download's live operation
+/// (v0.14.0) — the shared body of the Batal / Jeda / Lanjut
+/// commands. The state handler hears about the result and
+/// does the bookkeeping; the commands themselves only call.
+#[cfg(target_os = "windows")]
+fn with_dl_op(state: &AppState, id: &str, f: impl Fn(&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation)) {
+    let op = {
+        state
+            .dl_ops
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|e| e.op.0.clone())
+    };
+    if let Some(op) = op {
+        f(&op);
+    }
+}
+
+/// Cancel one in-flight download (v0.14.0). The operation
+/// turns INTERRUPTED / USER_CANCELED, the observer reports
+/// "cancelled" and drops the entry.
+#[tauri::command]
+fn download_cancel(state: State<'_, AppState>, id: String) {
+    #[cfg(target_os = "windows")]
+    with_dl_op(&state, &id, |op| {
+        let _ = unsafe { op.Cancel() };
+    });
+}
+
+/// Pause one in-flight download (v0.14.0). The operation
+/// turns INTERRUPTED / USER_PAUSED and KEEPS its observer
+/// entry, so Lanjut can resume this very download.
+#[tauri::command]
+fn download_pause(state: State<'_, AppState>, id: String) {
+    #[cfg(target_os = "windows")]
+    with_dl_op(&state, &id, |op| {
+        let _ = unsafe { op.Pause() };
+    });
+}
+
+/// Resume one paused or interrupted download (v0.14.0).
+/// Only meaningful while WebView2 reports CanResume for it;
+/// the UI only offers the button then.
+#[tauri::command]
+fn download_resume(state: State<'_, AppState>, id: String) {
+    #[cfg(target_os = "windows")]
+    with_dl_op(&state, &id, |op| {
+        let _ = unsafe { op.Resume() };
+    });
+}
+
+/// Forget one tracked download without touching it
+/// (v0.14.0): the UI calls this when a paused / interrupted
+/// row is removed, so the stored handle and the eviction
+/// protection end with the row.
+#[tauri::command]
+fn download_forget(state: State<'_, AppState>, id: String) {
+    state.dl_ops.lock().unwrap().remove(&id);
+}
+
+/// Which of these paths still name an existing file
+/// (v0.14.0): the downloads drawer's lazy stale-row check,
+/// batched so one render costs one call.
+#[tauri::command]
+fn files_exist(paths: Vec<String>) -> Vec<bool> {
+    paths
+        .iter()
+        .map(|p| std::path::Path::new(p).is_file())
+        .collect()
+}
+
 /// One bounded string field out of a bridge message: anything
 /// that is not a string is empty, anything longer is cut.
 fn bridge_str(v: &serde_json::Value, key: &str, max: usize) -> String {
@@ -984,20 +1482,21 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
             // until the v0.11.0 panel surfaces liveness.
         }
         Some("pagepointer") => {
-            // Outside-click signal for the notification
-            // drawer (v0.12.2): the page reports its
+            // Outside-click signal for the right-side
+            // drawers (v0.12.2 for notifications; generalized
+            // to any drawer in v0.14.0): the page reports its
             // pointerdowns (throttled page-side to one per
             // 500 ms), but a press only means "close the
-            // drawer" while the drawer is actually open. The
+            // drawer" while a drawer is actually open. The
             // gate lives here because the page is never told
-            // the drawer's state. Drawer open: the UI hears
+            // the drawers' state. Drawer open: the UI hears
             // about it and closes the drawer through
             // closePanels — the same path as the X button
             // and Escape — so the pushed service rect is
-            // restored by set_inbox_open(false) exactly as
-            // usual. Drawer closed: dropped right here, no
-            // emit, no side effects.
-            if *state.inbox_open.lock().unwrap() {
+            // restored by set_drawer_open(false) exactly as
+            // usual. No drawer: dropped right here, no emit,
+            // no side effects.
+            if *state.drawer_open.lock().unwrap() {
                 let _ = app.emit_to(UI_LABEL, "page-pointer", ());
             }
         }
@@ -1354,9 +1853,27 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
             // exactly like pinned services: they neither count
             // towards the limit nor can be chosen as victims.
             let protected = split_protected_labels(state);
+            // Services with a download in flight (v0.14.0) are
+            // exempt the same way: a DownloadOperation dies
+            // with its webview, so evicting its source would
+            // silently kill the download mid-flight. (Sources
+            // that are not services — "link-popup",
+            // "sodium-update" — map to labels that never match
+            // a service webview, so they exempt nothing.)
+            let downloading: HashSet<String> = state
+                .dl_ops
+                .lock()
+                .unwrap()
+                .values()
+                .map(|e| label_for(&e.source))
+                .collect();
             let non_pinned: Vec<&String> = mru
                 .iter()
-                .filter(|l| !pinned.contains(id_from_label(l)) && !protected.contains(*l))
+                .filter(|l| {
+                    !pinned.contains(id_from_label(l))
+                        && !protected.contains(*l)
+                        && !downloading.contains(*l)
+                })
                 .collect();
             if non_pinned.len() <= target {
                 None
@@ -1380,6 +1897,11 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
                 // Same for its per-webview bridge state: a dead
                 // webview must not stay marked as attached.
                 clear_bridge_state(state, id_from_label(&v));
+                // And its download-observer state (v0.14.0).
+                // Eviction can no longer pick a downloading
+                // service, so this is belt-and-braces today —
+                // but a stale op must never outlive its webview.
+                clear_download_state(state, &v, id_from_label(&v));
                 state.alive_mru.lock().unwrap().retain(|l| l != &v);
             }
             None => break,
@@ -1420,18 +1942,20 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
     }
 }
 
-/// Open or close the notification drawer (v0.11.1). Unlike the
-/// modal panels, the drawer does NOT hide the services: the
-/// flag is all the layout pass needs — in single mode it
-/// shrinks the active service by the drawer width (push), in
-/// split mode it parks the companion so the drawer overlays
-/// the right pane. The UI calls this on every drawer open /
-/// close path (the shared panel machinery routes through it)
-/// and once with `false` at startup, so the flag can never
-/// outlive the drawer.
+/// Open or close a right-side drawer (v0.11.1 as
+/// set_inbox_open for the notification drawer; generalized
+/// to set_drawer_open in v0.14.0 for the downloads drawer).
+/// Unlike the modal panels, a drawer does NOT hide the
+/// services: the flag is all the layout pass needs — in
+/// single mode it shrinks the active service by the drawer
+/// width (push), in split mode it parks the companion so
+/// the drawer overlays the right pane. The UI calls this on
+/// every drawer open / close path (the shared panel
+/// machinery routes through it) and once with `false` at
+/// startup, so the flag can never outlive a drawer.
 #[tauri::command]
-fn set_inbox_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
-    *state.inbox_open.lock().unwrap() = open;
+fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
+    *state.drawer_open.lock().unwrap() = open;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
@@ -1501,9 +2025,11 @@ async fn open_link_popup(
                 "link-popup".to_string(),
             ));
         let (pos, size) = popup_bounds(&window);
-        window
+        let wv = window
             .add_child(builder, pos, size)
             .map_err(|e| e.to_string())?;
+        // Download observer (v0.14.0), same as the services.
+        attach_download_observer(&app, &wv, "link-popup");
     }
     Ok(())
 }
@@ -1516,6 +2042,10 @@ fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.close();
     }
+    // The popup webview is destroyed: its download-observer
+    // registration must not outlive it, or a re-opened popup
+    // would never be observed again (v0.14.0).
+    clear_download_state(&state, POPUP_LABEL, "link-popup");
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
@@ -1571,6 +2101,10 @@ fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
     }
     let _ = app.emit_to(UI_LABEL, "unread-changed", (id.clone(), 0usize));
     clear_bridge_state(&state, &id);
+    // The webview is gone, so its downloads die with it
+    // (v0.14.0): drop their observer entries rather than
+    // leaving Batal / Jeda / Lanjut aimed at a dead object.
+    clear_download_state(&state, &label, &id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
@@ -1618,6 +2152,9 @@ fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
     }
     let _ = app.emit_to(UI_LABEL, "unread-changed", (id.clone(), 0usize));
     clear_bridge_state(&state, &id);
+    // Same download-observer cleanup as close_service
+    // (v0.14.0): the webview is gone, its downloads with it.
+    clear_download_state(&state, &label, &id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
@@ -1983,6 +2520,48 @@ fn reveal_file(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Open a downloaded file with its default application
+/// (v0.14.0), the Buka file button in the downloads drawer.
+/// ShellExecuteW with the "open" verb is the canonical
+/// Windows route — unlike `cmd /C start` it does not mangle
+/// paths with spaces or quotes. Guarded like run_installer:
+/// the file must exist, and the path only ever comes from
+/// the drawer's own rows (live downloads and Sodium's own
+/// history), never from free-form input.
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+    if !p.is_file() {
+        return Err("file not found".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let r = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecuteW reports success as a value above 32.
+        if (r.0 as isize) <= 32 {
+            return Err("could not open file".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("windows only".into())
+    }
+}
+
 /// Replace the active YouTube adblock script (the UI downloaded a
 /// newer one from the repo). Applies to service webviews created
 /// after this call; alive ones keep the script they started with.
@@ -2137,7 +2716,13 @@ pub fn run() {
                     state.download_dir.clone(),
                     "sodium-update".to_string(),
                 ));
-            window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
+            let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
+            // Download observer (v0.14.0) for the UI webview
+            // too — but its downloads are the app's own
+            // update installers (source "sodium-update"),
+            // which keep their separate updater flow: the UI
+            // never shows them in the downloads drawer.
+            attach_download_observer(app.handle(), &ui_wv, "sodium-update");
             *state.main_window.lock().unwrap() = Some(window);
             if let Ok(dir) = app.path().download_dir() {
                 *state.download_dir.lock().unwrap() = dir;
@@ -2160,7 +2745,7 @@ pub fn run() {
             switch_service,
             start_service_hidden,
             set_services_visible,
-            set_inbox_open,
+            set_drawer_open,
             close_service,
             close_webview,
             set_pinned,
@@ -2184,6 +2769,12 @@ pub fn run() {
             alive_services,
             reload_service,
             reveal_file,
+            open_file,
+            download_cancel,
+            download_pause,
+            download_resume,
+            download_forget,
+            files_exist,
             load_config,
             save_config,
             export_config,

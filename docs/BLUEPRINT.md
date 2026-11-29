@@ -1249,3 +1249,134 @@ Batas jujur (tertulis juga di teks keterangan UI):
   (celah lama sejak v0.10.0) — Mode Senyap tidak
   memperbaikinya dan tidak memperburuknya.
 - Perbaikan compile pasca-commit awal v0.13.0: build CI branch gagal E0107 karena tipe kembalian `make_tray_menu` ditulis `tauri::menu::Menu` tanpa generic — diperbaiki menjadi `Menu<tauri::Wry>` (runtime bawaan `AppHandle`), dan panggilan `TrayIcon::set_menu` di `set_global_mute` dibungkus `Some(menu)` sesuai signature tauri 2.12.7 yang menerima `Option<M: ContextMenu>` (cacat kedua ini tertutup error pertama di log CI).
+
+## 26. Catatan v0.14.0 (29 Nov 2026) — Panel Unduhan jadi laci + progres asli
+
+Paket 11 poin dari riset Panel Unduhan
+(`riset-ui-panel-unduhan-2026-11-29.md`): panel unduhan
+yang sejak lama hanya panel modal riwayat kini menjadi
+laci kanan sejajar laci notifikasi, dengan progres
+unduhan asli dari WebView2.
+
+Mekanisme:
+
+- **Bentuk**: `#dlPanel` berubah kelas dari `.picker`
+  menjadi `.drawer` 380px (dorong di mode tunggal,
+  overlay saat split — mesin yang sama dengan laci
+  notifikasi). Flag geometri Rust digeneralisasi:
+  `inbox_open`/`set_inbox_open` menjadi
+  `drawer_open`/`set_drawer_open`, satu flag bersama
+  untuk kedua laci (manajer panel `allPanels` tidak
+  pernah menampilkan dua panel sekaligus). Gerbang
+  pagepointer v0.12.2 membaca flag yang sama, jadi klik
+  di halaman layanan kini menutup laci unduhan juga.
+  Menu ⋯ di kepala laci berisi "Bersihkan yang selesai".
+- **Progres dari pengamat WebView2 hanya-mengamati**
+  (`attach_download_observer`, pola `attach_bridge`):
+  `with_webview` → `CoreWebView2` → cast
+  `ICoreWebView2_4.add_DownloadStarting`, lalu per
+  operasi berlangganan `BytesReceivedChanged` +
+  `StateChanged`. Callback Tauri memang hanya tahu
+  mulai/selesai — persen tidak ada di lapisan itu.
+  DISIPLIN MUTLAK: pengamat tidak pernah memanggil
+  `SetResultFilePath`/`SetHandled`/`SetCancel` pada
+  args — dialog Save As dan jalur akhir tetap milik
+  handler Tauri/wry yang ada (urutan antar-pendaftar
+  COM tidak dijamin; ikut menulis = balapan). Jalur
+  final otoritatif tetap event `download-finished`
+  Tauri; pengamat membaca `ResultFilePath` hanya untuk
+  label barisnya sendiri. Dipasang di ketiga webview
+  yang memasang `on_download`: layanan, popup tautan,
+  dan UI — tetapi unduhan webview UI adalah installer
+  update (sumber `sodium-update`) yang TIDAK masuk
+  laci; alur updater tetap terpisah seperti sebelumnya.
+- **Emit dijatah** ±4/detik per unduhan (perubahan
+  keadaan selalu diteruskan). Payload
+  `download-progress`: `{id, source, name, path,
+  received, total, status, can_resume, reason}`.
+  `total = -1` (server tanpa Content-Length) → bar tak
+  tentu + byte diterima berjalan, tanpa persen karangan.
+- **Referensi operasi disimpan** di
+  `AppState.dl_ops`: id pengamat (`dl-<n>`) → handle
+  `ICoreWebView2DownloadOperation` + sumber + cap
+  emit terakhir. Handle hanya disentuh dari thread UI
+  (callback WebView2 dan command sinkron Tauri berjalan
+  di thread utama yang sama). Entri dibuang saat:
+  selesai, dibatalkan pengguna, terputus tanpa bisa
+  dilanjutkan, UI memanggil `download_forget`, atau
+  webview sumber dihancurkan (`clear_download_state`,
+  dipanggil dari eviksi/`close_service`/`close_webview`/
+  tutup popup, di samping `clear_bridge_state`).
+  Dijeda dan terputus-yang-bisa-dilanjut MENYIMPAN
+  entrinya — `Resume` butuh handle yang sama.
+- **Batal / Jeda / Lanjut** adalah command tipis
+  (`download_cancel`/`download_pause`/`download_resume`)
+  yang memanggil `Cancel()`/`Pause()`/`Resume()` pada
+  handle tersimpan; pembukuan keadaan selalu lewat
+  handler `StateChanged` pengamat. "Dijeda" dikenali
+  dari INTERRUPTED + `USER_PAUSED`, "Dibatalkan" dari
+  INTERRUPTED + `USER_CANCELED`, Lanjut hanya tampil
+  bila `CanResume` true. Alasan putus lain dipetakan ke
+  label ringkas Indonesia (jaringan/server/disk/akses/
+  keamanan) untuk baris Gagal.
+- **Perlindungan eviksi**: layanan yang punya unduhan
+  berjalan (entri `dl_ops` bersumber id-nya) dikecualikan
+  dari eviksi LRU — tidak dihitung, tidak bisa jadi
+  korban — persis perlakuan panel split. Unduhan terikat
+  umur webview sumbernya; tanpa ini eviksi akan memutus
+  unduhan diam-diam. Save As dipertahankan apa adanya.
+- **Buka file**: command baru `open_file` memakai
+  `ShellExecuteW` verb "open" (crate `windows` yang
+  sudah ada; tanpa dependensi baru), dengan penjagaan
+  ala `run_installer` — berkas harus ada, jalur hanya
+  datang dari baris laci sendiri. Buka folder tetap
+  `reveal_file`. Keberadaan berkas riwayat dicek malas
+  dan berkelompok lewat command `files_exist` saat laci
+  dirender; baris yang berkasnya hilang tampil redup
+  berlabel "Berkas tidak ditemukan", tombol Buka-nya
+  hilang, menyisakan Hapus.
+- **Isi laci**: kelompok "Sedang berjalan" selalu di
+  atas (bar + persen + `diterima dari total · kecepatan`,
+  atau bar tak tentu; aksi Jeda/Lanjut/Batal), lalu
+  riwayat berkepala hari memakai ulang helper laci
+  notifikasi (`inboxDayKey`/`inboxDayLabel`). Gagal dan
+  Dibatalkan kini ikut tercatat sebagai baris berstatus
+  — kecuali batal di dialog Save As, yang tidak pernah
+  punya baris berjalan dan tetap tanpa jejak seperti
+  sebelumnya. Persistensi tetap
+  `localStorage["sodium.downloads"]` batas 50, format
+  diperluas `{name, path, source, time, status, size,
+  reason}`; entri lama tanpa status terbaca "Selesai".
+  Entri Selesai ditulis oleh jalur `download-finished`
+  yang lama (toast + alur installer tidak berubah);
+  ukurannya diambil dari hitungan byte final pengamat.
+- **Penanda tombol**: `#dlBtn` memakai cincin progres
+  agregat (jumlah byte semua unduhan bertotal diketahui)
+  selama ada yang berjalan, lencana jumlah bila total
+  tidak diketahui, dan titik "baru selesai" yang padam
+  saat laci dibuka. `#dlPill` diperkaya persen (satu
+  unduhan: nama + persen; banyak: hitungan + persen
+  agregat).
+
+Batas jujur:
+
+- **Tidak ada kelanjutan lintas restart aplikasi.**
+  Objek operasi unduhan mati bersama proses; yang
+  sedang berjalan saat Sodium ditutup hilang, riwayat
+  hanya mencatat yang sudah selesai/gagal/dibatalkan
+  selama aplikasi hidup.
+- **Lanjut bergantung dukungan range server.**
+  `Resume()` hanya bekerja bila `CanResume()` true;
+  server tanpa dukungan range memaksa mulai dari nol
+  (WebView2 yang menangani; byte bisa kembali ke 0) —
+  tombolnya disembunyikan bila tidak bisa.
+- **Unduhan dari webview yang ditutup paksa tetap
+  putus**: menghapus layanan atau menutup popup di
+  tengah unduhan mengakhiri unduhannya (perlindungan
+  eviksi hanya menahan eviksi LRU, bukan tindakan
+  eksplisit pengguna).
+- Klik di dalam iframe halaman tetap tidak menutup
+  laci (warisan batas pagepointer v0.12.2).
+- Progres adalah jalur pengamat baru di atas COM
+  tingkat rendah — sekelas jembatan v0.10.0, perlu uji
+  unduhan nyata per jenis layanan.

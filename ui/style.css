@@ -109,6 +109,35 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .dlName{font-size:13px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dlMeta{font-size:11px;color:var(--muted);margin-top:2px}
 .dlEmpty{font-size:13px;color:var(--muted);padding:8px 0}
+/* Downloads drawer (v0.14.0): #dlBtn carries an aggregate
+   progress ring while downloads run (Chrome's pattern), a
+   count badge when the totals are unknown, and a "just
+   finished" dot that lives until the drawer is opened
+   (Firefox's glow, as a dot). The ring is an SVG circle
+   overlaid on the button, rotated so progress starts at
+   the top; JS drives stroke-dashoffset. */
+#dlBtn{position:relative}
+.dlRing{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) rotate(-90deg);pointer-events:none}
+.dlRing[hidden]{display:none}
+.dlRing circle{fill:none;stroke-width:2.5}
+.dlRingTrack{stroke:var(--border-strong)}
+.dlRingFill{stroke:var(--accent);stroke-linecap:round;stroke-dasharray:100.53;stroke-dashoffset:100.53}
+.dlDot{position:absolute;top:-2px;right:-2px;width:9px;height:9px;border-radius:50%;background:var(--badge);pointer-events:none}
+.dlDot[hidden]{display:none}
+/* Running rows stack name / meta / bar / actions; history
+   rows keep the horizontal .dlRow shape. */
+.dlRowCol{flex-direction:column;align-items:stretch;gap:7px}
+.dlBar{height:5px;border-radius:3px;background:var(--border-strong);overflow:hidden}
+.dlBarFill{height:100%;border-radius:3px;background:var(--accent);transition:width .25s var(--ease-out)}
+.dlBarFill.indet{width:40%!important;transition:none;animation:dlIndet 1.1s ease-in-out infinite alternate}
+@keyframes dlIndet{from{margin-left:0}to{margin-left:60%}}
+.dlActs{display:flex;gap:6px;justify-content:flex-end}
+.dlActBtn{background:var(--panel);border:1px solid var(--border-strong);border-radius:8px;color:var(--text);font:inherit;font-size:12px;font-weight:600;padding:4px 10px;cursor:pointer}
+.dlActBtn:hover{background:var(--raised)}
+.dlActBtn[disabled]{opacity:.45;cursor:default}
+.dlRow.stale{opacity:.55}
+.dlStatusFail{color:var(--danger-text)}
+.dlStatusMuted{color:var(--muted)}
 #inboxBtn{position:relative}
 .inboxBadge{position:absolute;top:-3px;right:-3px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;pointer-events:none;transition:transform .15s var(--ease-out)}
 .inboxBadge.pop{transform:scale(1.25)}
@@ -117,7 +146,8 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    the top bar, NOT a centred modal. In single mode Rust
    shrinks the active service by the same width (the drawer
    pushes it); in split mode it overlays the right pane. The
-   width formula is mirrored in Rust (inbox_drawer_width) —
+   width formula is mirrored in Rust (drawer_width, shared
+   with the downloads drawer since v0.14.0) —
    keep the two in step. The header stays fixed; only the
    list scrolls. */
 .drawer{position:fixed;top:44px;right:0;bottom:0;width:min(380px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
