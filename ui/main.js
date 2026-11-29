@@ -71,7 +71,7 @@ const store = {
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.notifSeenAt", "sodium.mute"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -170,6 +170,11 @@ const MUTE_DEFAULTS = { manualUntil: 0, manualOn: false, schedOn: false, schedSt
 let muteCfg = loadMuteCfg();
 let muteEff = computeMute(new Date());
 let mutePushed = null; // last effective bool sent to Rust; null = never
+// App lock (v0.15.0): while the app is locked, this hold forces
+// the effective mute on (toasts silenced) WITHOUT touching the
+// manual/schedule model — clearing it on unlock restores the
+// exact previous state through the normal evaluation below.
+let lockMuteHold = false;
 
 function loadMuteCfg() {
   let c = {};
@@ -252,6 +257,7 @@ function muteStatusText() {
 function evaluateMute() {
   const was = muteEff ? muteEff.on : false;
   muteEff = computeMute(new Date());
+  if (lockMuteHold) muteEff = { ...muteEff, on: true };
   if (mutePushed !== muteEff.on) {
     mutePushed = muteEff.on;
     invoke("set_global_mute", { muted: muteEff.on }).catch(() => {});
@@ -675,6 +681,11 @@ let lastFocus = null;
 // that was just (re)opened.
 let panelSeq = 0;
 async function openPanel(panel) {
+  // App lock (v0.15.0): while locked, NO panel may open — not
+  // Settings, not the drawers, not the update prompt (it is
+  // deferred until unlock). closePanels stays usable: locking
+  // itself closes whatever is open.
+  if (appLocked) return;
   // The first-open permission dialog saves on ANY way out
   // (v0.8.8): if another panel takes over while it is up, its
   // current choices land first. savePermChoices is defined with
@@ -738,7 +749,10 @@ async function closePanels() {
     drawerOpen = false;
     await invoke("set_drawer_open", { open: false }).catch(() => {});
   }
-  await invoke("set_services_visible", { visible: true });
+  // While the app is locked (v0.15.0) the services stay hidden
+  // no matter which close path ran — the lock screen owns the
+  // window until unlockApp restores them.
+  if (!appLocked) await invoke("set_services_visible", { visible: true });
   if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
 }
 
@@ -1892,6 +1906,7 @@ function paintSettings() {
   renderManage();
   paintAdblockPanel();
   paintMuteSettings();
+  paintLockSettings();
   // Default zoom: snap the stored value to the nearest step
   // so the select always shows a real choice.
   let dz = getDefaultZoom();
@@ -3203,6 +3218,300 @@ for (const c of el("muteSchedCustom").querySelectorAll("input[data-mute-day]")) 
 }
 
 // ------------------------------------------------------------------
+// App lock (v0.15.0) — Kunci Aplikasi PIN, Opsi B. The UI owns
+// the lock SCREEN and the triggers; the credential itself
+// lives entirely in Rust (DPAPI blobs in config.json under
+// "sodium.lock" — the PIN only ever crosses as a command
+// argument and is never stored here). Triggers: the boot gate
+// (initLockGate, called from init before any restore), the
+// tray item / Alt+Shift+L / idle watcher (all arrive as the
+// Rust "lock-app" event), and "Kunci sekarang" in Settings.
+// While locked: services are hidden from Rust, Mode Senyap is
+// forced on (lockMuteHold — the mute model itself is left
+// untouched and restored on unlock), every panel open is
+// refused (see openPanel), and the global-shortcut events are
+// ignored below. Closing the window to the tray stays allowed;
+// reopening it lands on this same screen.
+let appLocked = false;
+let lockConfigured = false;
+let lockHelloOn = false;
+let lockFails = 0;
+let lockWaitUntil = 0;
+let lockWaitTimer = null;
+let deferredRestore = null; // boot restore, run on first unlock
+let lockFormMode = null; // "setup" | "change" | "disable" | "hello"
+
+function lockAutoMinutes() {
+  const v = parseInt(localStorage.getItem("sodium.lockAuto") || "15", 10);
+  return [0, 1, 5, 15, 30, 60].includes(v) ? v : 15;
+}
+function pushLockIdle() {
+  invoke("set_lock_idle", { minutes: lockAutoMinutes() }).catch(() => {});
+}
+
+async function lockApp() {
+  if (!lockConfigured || appLocked) return;
+  appLocked = true;
+  invoke("set_app_locked", { locked: true }).catch(() => {});
+  // A leftover wrong-PIN pause from a previous lock cycle
+  // must not greet the new one.
+  if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
+  lockWaitUntil = 0;
+  lockFails = 0;
+  el("lockPin").disabled = false;
+  el("lockUnlockBtn").disabled = false;
+  await closePanels().catch(() => {});
+  lockMuteHold = true;
+  evaluateMute();
+  el("lockPin").value = "";
+  el("lockMsg").hidden = true;
+  el("lockForgotText").hidden = true;
+  el("lockHelloBtn").hidden = !lockHelloOn;
+  el("lockScreen").hidden = false;
+  await invoke("set_services_visible", { visible: false }).catch(() => {});
+  el("lockPin").focus();
+}
+
+async function unlockApp() {
+  if (!appLocked) return;
+  appLocked = false;
+  invoke("set_app_locked", { locked: false }).catch(() => {});
+  lockFails = 0;
+  lockMuteHold = false;
+  evaluateMute();
+  el("lockScreen").hidden = true;
+  el("lockPin").value = "";
+  await invoke("set_services_visible", { visible: true }).catch(() => {});
+  if (deferredRestore) {
+    const f = deferredRestore;
+    deferredRestore = null;
+    await f();
+  }
+}
+
+// The boot gate: asked BEFORE the pinned services start and
+// before the session restore, so a locked startup never shows
+// a frame of chat content — the restore is deferred whole and
+// runs on the first unlock instead.
+async function initLockGate() {
+  pushLockIdle();
+  let st = null;
+  try { st = await invoke("lock_status"); } catch { st = null; }
+  lockConfigured = !!(st && st.configured);
+  lockHelloOn = !!(st && st.hello_on);
+  if (!lockConfigured) return;
+  appLocked = true;
+  invoke("set_app_locked", { locked: true }).catch(() => {});
+  lockMuteHold = true;
+  evaluateMute();
+  el("lockHelloBtn").hidden = !lockHelloOn;
+  el("lockScreen").hidden = false;
+  await invoke("set_services_visible", { visible: false }).catch(() => {});
+  el("lockPin").focus();
+}
+
+function lockMsg(text) {
+  const m = el("lockMsg");
+  m.textContent = text;
+  m.hidden = false;
+}
+function shakePin() {
+  const p = el("lockPin");
+  p.classList.remove("shake");
+  void p.offsetWidth;
+  p.classList.add("shake");
+  p.focus();
+}
+function paintLockWait() {
+  const left = Math.ceil((lockWaitUntil - Date.now()) / 1000);
+  if (left <= 0) {
+    if (lockWaitTimer) { clearInterval(lockWaitTimer); lockWaitTimer = null; }
+    el("lockMsg").hidden = true;
+    el("lockPin").disabled = false;
+    el("lockUnlockBtn").disabled = false;
+    el("lockPin").focus();
+    return;
+  }
+  el("lockPin").disabled = true;
+  el("lockUnlockBtn").disabled = true;
+  lockMsg("Terlalu banyak percobaan — tunggu " + left + " detik.");
+}
+
+async function tryUnlock() {
+  if (!appLocked || Date.now() < lockWaitUntil) return;
+  const pin = el("lockPin").value.trim();
+  if (!/^\d{4,6}$/.test(pin)) { lockMsg("PIN salah"); shakePin(); return; }
+  let ok = false;
+  try { ok = await invoke("lock_verify", { pin }); } catch { ok = false; }
+  if (ok) { await unlockApp(); return; }
+  lockFails += 1;
+  el("lockPin").value = "";
+  if (lockFails >= 5) {
+    // Five wrong PINs: a flat 30 s pause (UI timer), the
+    // package's only brute-force brake on the live screen —
+    // the credential itself has no offline-fast hash to
+    // attack (see the Rust lock block).
+    lockFails = 0;
+    lockWaitUntil = Date.now() + 30000;
+    paintLockWait();
+    lockWaitTimer = setInterval(paintLockWait, 500);
+  } else {
+    lockMsg("PIN salah");
+    shakePin();
+  }
+}
+
+async function tryHelloUnlock() {
+  if (!appLocked) return;
+  let ok = false;
+  try { ok = await invoke("lock_hello_verify"); } catch { ok = false; }
+  if (ok) { await unlockApp(); return; }
+  lockMsg("Windows Hello tidak berhasil — coba lagi atau pakai PIN.");
+}
+
+el("lockUnlockBtn").addEventListener("click", tryUnlock);
+el("lockHelloBtn").addEventListener("click", tryHelloUnlock);
+el("lockPin").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") tryUnlock();
+});
+el("lockPin").addEventListener("input", () => {
+  const p = el("lockPin");
+  p.value = p.value.replace(/\D/g, "").slice(0, 6);
+  // A 6-digit PIN submits itself on the last digit; shorter
+  // PINs use Enter / the Buka button.
+  if (p.value.length === 6) tryUnlock();
+});
+el("lockForgot").addEventListener("click", () => {
+  el("lockForgotText").hidden = !el("lockForgotText").hidden;
+});
+// Tray "Kunci Sodium", Alt+Shift+L and the Rust idle watcher
+// all arrive as this one event; lockApp no-ops when no PIN is
+// configured or the app is already locked.
+window.__TAURI__.event.listen("lock-app", () => { lockApp(); });
+
+// Pengaturan → Umum: the lock controls. Painted from the Rust
+// credential state on every Settings paint; the PIN form is
+// one inline form reused by setup / change / disable / hello
+// (each mode shows only the fields it needs).
+async function paintLockSettings() {
+  let st = null;
+  try { st = await invoke("lock_status"); } catch { st = null; }
+  lockConfigured = !!(st && st.configured);
+  lockHelloOn = !!(st && st.hello_on);
+  el("lockOnToggle").checked = lockConfigured;
+  el("lockControls").hidden = !lockConfigured;
+  el("lockAutoSel").value = String(lockAutoMinutes());
+  const helloToggle = el("lockHelloToggle");
+  helloToggle.checked = lockHelloOn;
+  const note = el("lockHelloNote");
+  if (!lockConfigured) {
+    helloToggle.disabled = true;
+    note.hidden = true;
+    return;
+  }
+  let avail = false;
+  try { avail = await invoke("lock_hello_available"); } catch { avail = false; }
+  helloToggle.disabled = !avail && !lockHelloOn;
+  if (!avail) {
+    note.hidden = false;
+    note.textContent = "Windows Hello belum diatur di perangkat ini — atur dulu di Pengaturan Windows → Akun → Opsi masuk, lalu kembali ke sini.";
+  } else if (lockHelloOn) {
+    note.hidden = true;
+  } else {
+    note.hidden = false;
+    note.textContent = "Hello membuka kunci tanpa PIN dan menjadi jalan pemulihan bila PIN lupa. Mengaktifkannya meminta PIN sekali.";
+  }
+}
+
+function openLockForm(mode) {
+  lockFormMode = mode;
+  el("lockPinForm").hidden = false;
+  el("lockFormErr").hidden = true;
+  const old = el("lockOldPin"), nw = el("lockNewPin"), nw2 = el("lockNewPin2");
+  old.value = ""; nw.value = ""; nw2.value = "";
+  old.hidden = mode === "setup";
+  nw.hidden = nw2.hidden = mode === "disable" || mode === "hello";
+  (mode === "setup" ? nw : old).focus();
+}
+function closeLockForm() {
+  lockFormMode = null;
+  el("lockPinForm").hidden = true;
+  paintLockSettings();
+}
+function lockFormError(text) {
+  const e = el("lockFormErr");
+  e.textContent = text;
+  e.hidden = false;
+}
+
+async function saveLockForm() {
+  const old = el("lockOldPin").value.trim();
+  const nw = el("lockNewPin").value.trim();
+  const nw2 = el("lockNewPin2").value.trim();
+  const pinRe = /^\d{4,6}$/;
+  try {
+    if (lockFormMode === "setup") {
+      if (!pinRe.test(nw)) return lockFormError("PIN harus 4–6 digit angka.");
+      if (nw !== nw2) return lockFormError("Ulangi PIN baru tidak sama.");
+      await invoke("lock_setup", { pin: nw });
+      lockConfigured = true;
+      showToast("Kunci aplikasi aktif.");
+    } else if (lockFormMode === "change") {
+      if (!pinRe.test(nw)) return lockFormError("PIN baru harus 4–6 digit angka.");
+      if (nw !== nw2) return lockFormError("Ulangi PIN baru tidak sama.");
+      const ok = await invoke("lock_change", { oldPin: old, newPin: nw });
+      if (!ok) return lockFormError("PIN lama salah.");
+      showToast("PIN diganti.");
+    } else if (lockFormMode === "disable") {
+      const ok = await invoke("lock_disable", { pin: old });
+      if (!ok) return lockFormError("PIN salah.");
+      lockConfigured = false;
+      lockHelloOn = false;
+      showToast("Kunci aplikasi dimatikan.");
+    } else if (lockFormMode === "hello") {
+      const ok = await invoke("lock_hello_setup", { pin: old });
+      if (!ok) return lockFormError("PIN salah.");
+      lockHelloOn = true;
+      showToast("Windows Hello aktif untuk membuka kunci.");
+    } else {
+      return;
+    }
+    lockFormMode = null;
+    el("lockPinForm").hidden = true;
+    paintLockSettings();
+  } catch (err) {
+    lockFormError(String(err));
+  }
+}
+
+el("lockOnToggle").addEventListener("change", () => {
+  if (el("lockOnToggle").checked && !lockConfigured) openLockForm("setup");
+  else if (!el("lockOnToggle").checked && lockConfigured) openLockForm("disable");
+});
+el("lockChangeBtn").addEventListener("click", () => openLockForm("change"));
+el("lockNowBtn").addEventListener("click", () => { lockApp(); });
+el("lockAutoSel").addEventListener("change", () => {
+  localStorage.setItem("sodium.lockAuto", el("lockAutoSel").value);
+  scheduleConfigSave();
+  pushLockIdle();
+});
+el("lockHelloToggle").addEventListener("change", async () => {
+  if (el("lockHelloToggle").checked) {
+    openLockForm("hello");
+  } else {
+    try { await invoke("lock_hello_disable"); } catch {}
+    lockHelloOn = false;
+    paintLockSettings();
+  }
+});
+el("lockFormSave").addEventListener("click", saveLockForm);
+el("lockFormCancel").addEventListener("click", closeLockForm);
+for (const inp of [el("lockOldPin"), el("lockNewPin"), el("lockNewPin2")]) {
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") saveLockForm(); });
+  inp.addEventListener("input", () => { inp.value = inp.value.replace(/\D/g, "").slice(0, 6); });
+}
+
+// ------------------------------------------------------------------
 // Split view controls (v0.9.0). The toggle only exists while
 // the double gate passes (Rust reports it at startup and on
 // every "split-gate" change). The divider's drag is NOT tracked
@@ -3538,13 +3847,14 @@ window.__TAURI__.event.listen("unread-changed", (e) => {
 // Sodium window is focused (registered on window focus, released on
 // blur), because keydown inside a service webview never reaches this UI.
 window.__TAURI__.event.listen("shortcut-switch", (e) => {
+  if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
   const s = services[Number(e.payload)];
   if (s) switchTo(s);
 });
 
 // Ctrl+, from Rust (global shortcut while the window is
 // focused, v0.12.0): open the Settings panel.
-window.__TAURI__.event.listen("shortcut-settings", () => { openSettings(); });
+window.__TAURI__.event.listen("shortcut-settings", () => { if (!appLocked) openSettings(); });
 
 // "Mulai kelompok": right-clicking a named group separator in the
 // sidebar opens this panel; confirming starts every (enabled)
@@ -3740,7 +4050,7 @@ quickSearch.addEventListener("keydown", (e) => {
   }
 });
 
-window.__TAURI__.event.listen("quick-switch", () => { openQuickSwitch(); });
+window.__TAURI__.event.listen("quick-switch", () => { if (!appLocked) openQuickSwitch(); });
 
 // Export / import the whole configuration (services, groups, pins,
 // zoom, settings) as one JSON file — the same snapshot shape that
@@ -3925,6 +4235,10 @@ async function applyImport(snap) {
 // switcher (fallback for when focus sits in this UI webview —
 // inside a service webview the Rust global shortcut covers it).
 window.addEventListener("keydown", async (e) => {
+  // App lock (v0.15.0): every UI-side shortcut fallback below
+  // is dead while locked; the lock screen's own PIN field has
+  // its own key handler and is unaffected.
+  if (appLocked) return;
   if (e.altKey && e.code === "Space") {
     e.preventDefault();
     openQuickSwitch();
@@ -4033,6 +4347,12 @@ async function init() {
   resyncMute();
   render();
 
+  // App lock gate (v0.15.0): if a PIN credential exists, the
+  // app starts locked — lock screen up, services hidden —
+  // BEFORE anything below can show content. The session
+  // restore further down is deferred until the first unlock.
+  await initLockGate();
+
   // One-time favicon fetch for services that still have no icon image
   // (new custom services fetch theirs when they are added).
   for (const s of services) fetchFaviconFor(s);
@@ -4049,19 +4369,26 @@ async function init() {
 
   // First run: show the service picker once. Otherwise reopen the
   // service that was active when Sodium was closed, like Ferdium
-  // does, instead of landing on the welcome screen.
-  if (!localStorage.getItem("sodium.onboarded")) {
-    openPicker();
-  } else {
-    const lastId = localStorage.getItem("sodium.lastActive");
-    const last = services.find(s => s.id === lastId);
-    if (last && !disabled.has(last.id)) await switchTo(last);
-    // Split view restore: the ratio and companion choice are
-    // persisted, but the mode itself only comes back when the
-    // gate passes right now (enterSplit checks) and the stored
-    // companion is still usable next to the restored main.
-    await enterSplit();
-  }
+  // does, instead of landing on the welcome screen. When the
+  // boot gate locked the app, the whole restore is deferred and
+  // runs on unlock (pinned services above still start hidden —
+  // they are parked, never shown, while locked).
+  const restoreSession = async () => {
+    if (!localStorage.getItem("sodium.onboarded")) {
+      openPicker();
+    } else {
+      const lastId = localStorage.getItem("sodium.lastActive");
+      const last = services.find(s => s.id === lastId);
+      if (last && !disabled.has(last.id)) await switchTo(last);
+      // Split view restore: the ratio and companion choice are
+      // persisted, but the mode itself only comes back when the
+      // gate passes right now (enterSplit checks) and the stored
+      // companion is still usable next to the restored main.
+      await enterSplit();
+    }
+  };
+  if (appLocked) deferredRestore = restoreSession;
+  else await restoreSession();
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();
 }

@@ -1,6 +1,6 @@
 [package]
 name = "sodium"
-version = "0.14.1"
+version = "0.15.0"
 description = "Sodium - lightweight social aggregator inspired by Ferdium"
 authors = ["Agung Indra Oktoverianto"]
 edition = "2021"
@@ -25,7 +25,15 @@ tauri-plugin-global-shortcut = "2"
 # with_webview. Both crates are already in Cargo.lock as
 # transitive dependencies of wry/tauri at exactly these
 # versions; naming them here only makes them direct.
+# The windows features listed are pure cfg gates over modules
+# of the same locked crate (DPAPI, system idle, the WinRT
+# consent-verifier interop) — no new packages.
+# App lock (v0.15.0): windows-future is likewise already in
+# Cargo.lock (0.3.2, the windows crate's own async companion);
+# naming it only makes it direct so the Hello verification
+# operation's type can be named.
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
-windows = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Security_Credentials_UI"] }
+windows-future = "0.3"
 

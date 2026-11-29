@@ -1499,3 +1499,115 @@ Catatan samping (di luar cakupan perbaikan ini):
 tanda-di-dalam-closure yang sama dengan `dl_observed` —
 bila gejalanya muncul di progres unduhan (emit dobel),
 obatnya pola klaim sinkron yang sama.
+
+## 28. Catatan v0.15.0 (29 Nov 2026) — Kunci Aplikasi PIN (Opsi B: PIN + DPAPI + Windows Hello)
+
+Mengikuti riset `riset-ui-kunci-pin-2026-11-29.md` (paket
+Opsi B, 11 butir, di-gas Agung). Baris "Segera hadir" Kunci
+Aplikasi PIN di Pengaturan → Umum digantikan kontrol asli.
+
+- **Desain dua blob, tanpa PIN tersimpan, tanpa hash.** Saat
+  PIN dibuat, Rust mencetak token acak 32 byte
+  (BCryptGenRandom, RNG sistem) lalu mengenkripsinya dengan
+  DPAPI (`CryptProtectData`, `CRYPTPROTECT_UI_FORBIDDEN`)
+  memakai PIN sebagai *optional entropy*. Yang disimpan
+  hanya blob-nya. Blob kedua — token yang sama, DPAPI
+  **tanpa** entropy — dibuat saat Windows Hello diaktifkan
+  (mengaktifkannya meminta PIN sekali, untuk memulihkan
+  token); membuka via Hello = verifikasi sistem berhasil
+  DAN blob kedua terdekripsi. Verifikasi PIN adalah
+  dekripsi percobaan (`CryptUnprotectData`): integritas
+  DPAPI membuat PIN salah gagal, bukan menghasilkan token
+  sampah; panjang token (32) ikut diperiksa. Ganti PIN =
+  dekripsi dengan PIN lama, enkripsi ulang token yang sama
+  dengan PIN baru (blob Hello tetap sah). Mematikan kunci
+  selalu meminta PIN saat ini; blob Hello dihancurkan saat
+  Hello dinonaktifkan, bukan sekadar ditandai mati.
+- **Penyimpanan**: satu kunci top-level `sodium.lock` di
+  config.json (`{v, pin, hello, hello_on}`, blob base64 —
+  codec base64 kecil ditulis tangan agar tanpa dependensi
+  baru), dikelola Rust langsung lewat read-modify-write
+  atomik. Kunci ini **tidak masuk CFG_KEYS** (jadi tidak
+  pernah terekspor), impor mengabaikannya, dan `save_config`
+  menyuntikkannya kembali dari berkas di disk
+  (`preserve_lock_key`) karena snapshot UI tidak pernah
+  memuatnya — tanpa itu setiap penyimpanan UI akan
+  menghapus kredensial. Menghapus kunci `sodium.lock` dari
+  config.json dari luar aplikasi adalah jalur reset resmi
+  bila PIN lupa dan Hello tidak aktif; sesi login tidak
+  hilang (tinggal di folder profil layanan).
+- **Windows Hello IKUT di versi ini** (bukan jalur mundur
+  butir 11 riset). Semua permukaan API diaudit ke source
+  crate terkunci sebelum ditulis: `UserConsentVerifier`
+  (windows 0.62.2, `Security/Credentials/UI`) untuk cek
+  ketersediaan; prompt lewat interop
+  `IUserConsentVerifierInterop::RequestVerificationForWindowAsync`
+  (Win32/System/WinRT) dengan HWND jendela utama dari
+  Tauri (`Window::hwnd()` — tipe HWND windows 0.62.2 yang
+  sama, diverifikasi dari source tauri 2.12.7); hasil
+  ditunggu dengan `windows_future::Async::join`. Kedua
+  panggilan WinRT berjalan di thread khusus berapartemen
+  COM sendiri (`CoInitializeEx` MTA) karena thread command
+  Tauri tidak dijamin berapartemen. `windows-future` 0.3.2
+  dijadikan dependensi langsung — sudah ada di Cargo.lock
+  sebagai dependensi transitif crate `windows`; preseden
+  yang sama dengan webview2-com di v0.10.0, tanpa paket
+  atau versi baru. Fitur crate `windows` yang ditambah
+  (gerbang cfg murni): Win32_Security_Cryptography,
+  Win32_System_Com, Win32_System_SystemInformation,
+  Win32_System_WinRT, Win32_UI_Input_KeyboardAndMouse,
+  Security_Credentials_UI, Win32_Foundation. Baris Hello
+  di Umum tampil nonaktif + penjelasan bila perangkat
+  belum mengatur Hello — tidak disembunyikan.
+- **Gate boot**: `initLockGate()` di UI berjalan sesudah
+  model Mode Senyap dimuat dan SEBELUM layanan pin
+  dihidupkan/restore sesi. Bila kredensial ada: overlay
+  kunci tampil, `set_services_visible(false)`, dan seluruh
+  restore sesi (layanan terakhir / pemilih / split)
+  ditunda sebagai `deferredRestore` yang berjalan pada
+  buka kunci pertama — isi chat tidak pernah dirender di
+  balik layar kunci. Layanan pin tetap dihidupkan
+  tersembunyi saat terkunci (terparkir; sesi + pencatatan
+  notifikasi jalan, toast dibisukan oleh hold di bawah).
+- **Pemicu**: (a) startup bila aktif; (b) manual — item
+  tray "Kunci Sodium" (hanya aktif bila PIN ada; menu
+  dibangun ulang lewat `refresh_tray_menu` setiap mute /
+  keadaan kunci berbalik), pintasan `Alt+Shift+L`
+  (ditambah ke `focus_shortcuts` + handler plugin),
+  tombol "Kunci sekarang" di Umum; (c) auto-lock idle
+  sistem-wide: thread Rust memeriksa ±30 detik
+  `GetLastInputInfo` (idle seluruh komputer, pola Rambox)
+  melawan ambang yang didorong UI (`set_lock_idle`;
+  pilihan Nonaktif / 1 / 5 / 15 / 30 / 60 menit, bawaan
+  15, tersimpan sebagai `sodium.lockAuto` di CFG_KEYS)
+  lalu mengirim event `lock-app`. Ketiga jalur manual
+  tiba di UI sebagai event `lock-app` yang sama — UI yang
+  memiliki layar kunci, seperti pola `mute-toggle`. Kunci
+  saat Windows dikunci/tidur TIDAK ikut versi ini.
+- **Selama terkunci**: overlay penuh `#lockScreen` di
+  webview UI (bukan `.picker` — tidak ada jalan keluar
+  Esc/klik-luar); layanan disembunyikan dari Rust; Mode
+  Senyap dipaksa aktif lewat `lockMuteHold` yang di-OR ke
+  evaluasi mute (model manual/jadwal tidak disentuh dan
+  pulih persis saat buka); `openPanel` menolak semua
+  panel (prompt update tertunda sampai buka); event
+  pintasan global (shortcut-switch/settings/quick-switch)
+  dan fallback keydown UI diabaikan; `closePanels` tidak
+  pernah lagi menampilkan layanan selama terkunci. Tutup
+  jendela ke tray tetap boleh; membuka lagi tetap layar
+  kunci yang sama.
+- **Layar kunci**: polos — tile Na + kolom PIN (password,
+  maks 6 digit, Enter untuk membuka, terkirim otomatis
+  saat digit ke-6 terisi) + tombol Windows Hello bila
+  aktif + tautan "Lupa PIN" yang hanya menjelaskan singkat
+  (langkah reset lengkap hanya tertulis di bantuan
+  Pengaturan). PIN salah: kolom bergoyang + "PIN salah".
+  5 kali salah → jeda 30 detik (timer UI, input dimatikan
+  selama jeda).
+- **Batas jujur** (teksnya dipasang persis di Umum): kunci
+  ini gerbang layar, bukan enkripsi — profil layanan di
+  %APPDATA% tetap bisa dibaca siapa pun yang punya akses
+  berkas; blob DPAPI terikat pengguna Windows + mesin ini
+  (tidak berguna disalin ke mesin lain, tetapi bisa dibuka
+  proses apa pun yang berjalan sebagai pengguna yang
+  sama); layanan tetap hidup di latar selama terkunci.

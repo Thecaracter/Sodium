@@ -79,6 +79,26 @@ struct AppState {
     /// every settings change, and on a periodic re-evaluation
     /// tick (see set_global_mute).
     global_mute: Mutex<bool>,
+    /// App lock (v0.15.0, Kunci Aplikasi PIN): whether a PIN
+    /// credential exists. The credential itself — two DPAPI
+    /// blobs — lives in config.json under the top-level
+    /// "sodium.lock" key and is managed ONLY by the lock
+    /// commands below (never by the UI's CFG_KEYS mirror,
+    /// never exported). This flag is the cheap in-memory copy
+    /// the tray menu and the idle watcher consult; it is read
+    /// from the store in setup and kept current by every lock
+    /// command that creates or removes the credential.
+    lock_configured: Mutex<bool>,
+    /// Auto-lock delay in minutes (0 = off), pushed by the UI
+    /// at startup and on every change of the setting — the
+    /// same push pattern as the mute bool. The idle watcher
+    /// thread reads it together with lock_configured.
+    lock_idle_minutes: Mutex<u32>,
+    /// Whether the app is locked right now, pushed by the UI
+    /// whenever it enters or leaves the locked state, so the
+    /// idle watcher does not re-fire the lock event at a UI
+    /// that is already showing the lock screen.
+    app_locked: Mutex<bool>,
     /// Page notifications recorded by the bridge script
     /// (v0.10.0), surfaced by the v0.11.0 notification panel.
     /// Mirrored to notifications.json in the app data dir
@@ -667,7 +687,8 @@ fn make_download_handler(
 }
 
 /// Global shortcuts owned by Sodium: Ctrl+1..9 (switch service),
-/// Alt+Space (quick switcher) and Ctrl+, (settings panel, v0.12.0).
+/// Alt+Space (quick switcher), Ctrl+, (settings panel, v0.12.0)
+/// and Alt+Shift+L (lock the app, v0.15.0 — the Rambox pattern).
 /// They are registered only while the
 /// Sodium window is focused (and released on blur, so other apps keep
 /// their keys): keydown events inside a service webview never reach
@@ -691,6 +712,10 @@ fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     .collect();
     list.push(Shortcut::new(Some(Modifiers::ALT), Code::Space));
     list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Comma));
+    list.push(Shortcut::new(
+        Some(Modifiers::ALT | Modifiers::SHIFT),
+        Code::KeyL,
+    ));
     list
 }
 
@@ -1839,7 +1864,11 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
 /// are handled by the tray icon's on_menu_event regardless of
 /// which menu instance is attached, so replacing the menu
 /// does not disturb the handler.
-fn make_tray_menu(app: &tauri::AppHandle, muted: bool) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+fn make_tray_menu(
+    app: &tauri::AppHandle,
+    muted: bool,
+    lock_configured: bool,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem};
     let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium", true, None::<&str>)?;
     let mute_item = CheckMenuItem::with_id(
@@ -1850,10 +1879,22 @@ fn make_tray_menu(app: &tauri::AppHandle, muted: bool) -> tauri::Result<tauri::m
         muted,
         None::<&str>,
     )?;
+    // App lock (v0.15.0): enabled only while a PIN exists —
+    // a lock item that does nothing would be a dead control.
+    // The click is forwarded to the UI as an event, exactly
+    // like tray-mute: the UI owns the locking itself.
+    let lock_item = MenuItem::with_id(
+        app,
+        "tray-lock",
+        "Kunci Sodium",
+        lock_configured,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "tray-quit", "Keluar", true, None::<&str>)?;
     MenuBuilder::new(app)
         .item(&open_item)
         .item(&mute_item)
+        .item(&lock_item)
         .separator()
         .item(&quit_item)
         .build()
@@ -1861,7 +1902,7 @@ fn make_tray_menu(app: &tauri::AppHandle, muted: bool) -> tauri::Result<tauri::m
 
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let menu = make_tray_menu(app, false)?;
+    let menu = make_tray_menu(app, false, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("Sodium")
         .menu(&menu)
@@ -1877,6 +1918,11 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             // this menu with the authoritative check mark.
             "tray-mute" => {
                 let _ = app.emit_to(UI_LABEL, "mute-toggle", ());
+            }
+            // App lock (v0.15.0): forwarded to the UI, which
+            // owns the lock screen; see the "lock-app" event.
+            "tray-lock" => {
+                let _ = app.emit_to(UI_LABEL, "lock-app", ());
             }
             "tray-quit" => begin_graceful_shutdown(app),
             _ => {}
@@ -2397,10 +2443,18 @@ fn set_global_mute(app: tauri::AppHandle, state: State<'_, AppState>, muted: boo
         flipped
     };
     if flipped {
-        if let Some(tray) = app.tray_by_id("main-tray") {
-            if let Ok(menu) = make_tray_menu(&app, muted) {
-                let _ = tray.set_menu(Some(menu));
-            }
+        refresh_tray_menu(&app, &state);
+    }
+}
+
+/// Rebuild the tray menu from the current mute + lock state
+/// (its two stateful items). Called whenever either flips.
+fn refresh_tray_menu(app: &tauri::AppHandle, state: &AppState) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let muted = *state.global_mute.lock().unwrap();
+        let lock_on = *state.lock_configured.lock().unwrap();
+        if let Ok(menu) = make_tray_menu(app, muted, lock_on) {
+            let _ = tray.set_menu(Some(menu));
         }
     }
 }
@@ -2727,14 +2781,634 @@ fn load_config(app: tauri::AppHandle) -> Option<String> {
 
 /// Write the settings file atomically (temp file + rename), so a
 /// crash mid-write cannot corrupt the only copy.
+///
+/// The app-lock credential (v0.15.0) lives in this same file
+/// under the top-level "sodium.lock" key but is managed ONLY by
+/// the lock commands — the UI's snapshot never contains it, so
+/// without preservation every UI save would wipe the PIN. The
+/// existing key is carried over verbatim; when the lock has
+/// been disabled the key is absent from disk and nothing is
+/// resurrected.
 #[tauri::command]
 fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let data = preserve_lock_key(&dir.join("config.json"), data);
     let tmp = dir.join("config.json.tmp");
     std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Carry the top-level "sodium.lock" entry of the on-disk
+/// config over into an incoming UI snapshot that lacks it.
+/// Any parse failure along the way leaves the incoming data
+/// untouched (the pre-v0.15.0 behaviour).
+fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
+    let Ok(mut incoming) = serde_json::from_str::<serde_json::Value>(&data) else {
+        return data;
+    };
+    let Some(obj) = incoming.as_object_mut() else {
+        return data;
+    };
+    if obj.contains_key("sodium.lock") {
+        return data;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return data;
+    };
+    let Ok(existing) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return data;
+    };
+    if let Some(lock) = existing.get("sodium.lock") {
+        obj.insert("sodium.lock".to_string(), lock.clone());
+        if let Ok(out) = serde_json::to_string(&incoming) {
+            return out;
+        }
+    }
+    data
+}
+
+// ------------------------------------------------------------------
+// App lock (v0.15.0) — Kunci Aplikasi PIN, Opsi B.
+//
+// The PIN is never stored and never hashed. Setting a PIN
+// mints a random 32-byte token and DPAPI-encrypts it with the
+// PIN as optional entropy; only the blob is kept, in this
+// file's top-level "sodium.lock" key, managed ONLY by the
+// commands below: the key never enters the UI's CFG_KEYS
+// mirror (so it is never exported), imports ignore it, and
+// save_config carries it over verbatim (see preserve_lock_key
+// above). Unlocking = a trial decryption: DPAPI integrity
+// makes a wrong PIN fail, a right one succeed. Windows Hello
+// is the alternative opener: a second blob of the SAME token,
+// DPAPI-encrypted with NO entropy, created only after the PIN
+// has been presented once; opening via Hello means the OS
+// verification succeeded AND that blob decrypts. Deleting the
+// "sodium.lock" key from config.json by hand is the documented
+// last-resort reset — login sessions live in the per-service
+// profile folders and are untouched by it.
+//
+// Honest scope (also stated in the Settings UI): this is a
+// screen gate, not encryption. Service profiles on disk stay
+// readable, and DPAPI blobs are bound to this Windows user on
+// this machine — useless copied elsewhere, openable by any
+// process running as the same user.
+
+/// The stored credential: two DPAPI blobs of one random token.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LockStore {
+    v: u32,
+    /// Base64 DPAPI blob of the token, PIN as entropy.
+    pin: String,
+    /// Base64 DPAPI blob of the same token, no entropy — the
+    /// Windows Hello path, gated by the OS verification.
+    #[serde(default)]
+    hello: Option<String>,
+    #[serde(default)]
+    hello_on: bool,
+}
+
+fn config_file_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("config.json"))
+}
+
+fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
+    let Some(path) = config_file_path(app) else {
+        return serde_json::Value::Null;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return serde_json::Value::Null;
+    };
+    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+}
+
+fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("config.json.tmp");
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join("config.json")).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
+    let cfg = read_config_value(app);
+    serde_json::from_value(cfg.get("sodium.lock")?.clone()).ok()
+}
+
+fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
+    let mut cfg = read_config_value(app);
+    if !cfg.is_object() {
+        cfg = serde_json::json!({});
+    }
+    let obj = cfg.as_object_mut().expect("config object");
+    match store {
+        Some(s) => {
+            obj.insert(
+                "sodium.lock".to_string(),
+                serde_json::to_value(s).map_err(|e| e.to_string())?,
+            );
+        }
+        None => {
+            obj.remove("sodium.lock");
+        }
+    }
+    write_config_value(app, &cfg)
+}
+
+/// Minimal standard-base64 codec for the DPAPI blobs — small
+/// enough to write by hand rather than take a dependency for.
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a') as u32 + 26),
+            b'0'..=b'9' => Some((c - b'0') as u32 + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut n: u32 = 0;
+        for (i, &c) in chunk.iter().enumerate() {
+            n |= if c == b'=' {
+                0
+            } else {
+                val(c)? << (18 - 6 * i)
+            };
+        }
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// DPAPI-protect `data`, optionally with `entropy` mixed in
+/// (the PIN). CRYPTPROTECT_UI_FORBIDDEN guarantees no system
+/// prompt can ever appear from this call.
+#[cfg(windows)]
+fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    unsafe {
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        };
+        let entropy_blob = entropy.map(|e| CRYPT_INTEGER_BLOB {
+            cbData: e.len() as u32,
+            pbData: e.as_ptr() as *mut u8,
+        });
+        let entropy_ref = entropy_blob
+            .as_ref()
+            .map(|b| b as *const CRYPT_INTEGER_BLOB);
+        let mut out_blob = CRYPT_INTEGER_BLOB::default();
+        CryptProtectData(
+            &in_blob,
+            windows::core::PCWSTR::null(),
+            entropy_ref,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| e.to_string())?;
+        let out = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut core::ffi::c_void)));
+        Ok(out)
+    }
+}
+
+#[cfg(not(windows))]
+fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    Err("DPAPI hanya tersedia di Windows.".to_string())
+}
+
+/// Trial decryption is the PIN check: DPAPI integrity makes a
+/// wrong entropy fail instead of returning garbage.
+#[cfg(windows)]
+fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    unsafe {
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: blob.len() as u32,
+            pbData: blob.as_ptr() as *mut u8,
+        };
+        let entropy_blob = entropy.map(|e| CRYPT_INTEGER_BLOB {
+            cbData: e.len() as u32,
+            pbData: e.as_ptr() as *mut u8,
+        });
+        let entropy_ref = entropy_blob
+            .as_ref()
+            .map(|b| b as *const CRYPT_INTEGER_BLOB);
+        let mut out_blob = CRYPT_INTEGER_BLOB::default();
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            entropy_ref,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| e.to_string())?;
+        let out = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut core::ffi::c_void)));
+        Ok(out)
+    }
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    Err("DPAPI hanya tersedia di Windows.".to_string())
+}
+
+/// The lock token: 32 bytes from the Windows cryptographic
+/// RNG (BCryptGenRandom with the system-preferred RNG).
+#[cfg(windows)]
+fn random_token() -> Result<Vec<u8>, String> {
+    use windows::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    let mut buf = vec![0u8; 32];
+    let status = unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status.0 < 0 {
+        return Err(format!("BCryptGenRandom gagal (0x{:08x})", status.0 as u32));
+    }
+    Ok(buf)
+}
+
+#[cfg(not(windows))]
+fn random_token() -> Result<Vec<u8>, String> {
+    Err("RNG sistem hanya tersedia di Windows.".to_string())
+}
+
+fn valid_pin(pin: &str) -> bool {
+    (4..=6).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Recover the token with a PIN, or None when the PIN is wrong
+/// (or the store is damaged). The length check keeps a fluke
+/// decryption from ever counting as success.
+fn unlock_token(store: &LockStore, pin: &str) -> Option<Vec<u8>> {
+    let blob = b64_decode(&store.pin)?;
+    let token = dpapi_unprotect(&blob, Some(pin.as_bytes())).ok()?;
+    if token.len() == 32 {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+#[derive(serde::Serialize)]
+struct LockStatus {
+    configured: bool,
+    hello_on: bool,
+}
+
+/// Whether a PIN credential exists, and whether the Windows
+/// Hello opener is armed. The UI asks at boot (the startup
+/// gate) and whenever Settings → Umum is painted.
+#[tauri::command]
+fn lock_status(app: tauri::AppHandle) -> LockStatus {
+    match read_lock_store(&app) {
+        Some(s) => LockStatus {
+            configured: true,
+            hello_on: s.hello_on && s.hello.is_some(),
+        },
+        None => LockStatus {
+            configured: false,
+            hello_on: false,
+        },
+    }
+}
+
+/// Create the credential: mint the token, encrypt it with the
+/// PIN, store only the blob. Any previous Hello blob is
+/// dropped — it wrapped a token that no longer exists.
+#[tauri::command]
+fn lock_setup(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    pin: String,
+) -> Result<(), String> {
+    if !valid_pin(&pin) {
+        return Err("PIN harus 4–6 digit angka.".to_string());
+    }
+    let token = random_token()?;
+    let blob = dpapi_protect(&token, Some(pin.as_bytes()))?;
+    let store = LockStore {
+        v: 1,
+        pin: b64_encode(&blob),
+        hello: None,
+        hello_on: false,
+    };
+    write_lock_store(&app, Some(&store))?;
+    *state.lock_configured.lock().unwrap() = true;
+    refresh_tray_menu(&app, &state);
+    Ok(())
+}
+
+/// The lock screen's PIN check: true only when the trial
+/// decryption recovers the token.
+#[tauri::command]
+fn lock_verify(app: tauri::AppHandle, pin: String) -> bool {
+    let Some(store) = read_lock_store(&app) else {
+        return false;
+    };
+    unlock_token(&store, &pin).is_some()
+}
+
+/// Change the PIN (the old one is always required first):
+/// decrypt the token with the old PIN, re-encrypt the SAME
+/// token with the new one. A Hello blob, if any, stays valid —
+/// it wraps the same token.
+#[tauri::command]
+fn lock_change(app: tauri::AppHandle, old_pin: String, new_pin: String) -> Result<bool, String> {
+    if !valid_pin(&new_pin) {
+        return Err("PIN baru harus 4–6 digit angka.".to_string());
+    }
+    let Some(mut store) = read_lock_store(&app) else {
+        return Ok(false);
+    };
+    let Some(token) = unlock_token(&store, &old_pin) else {
+        return Ok(false);
+    };
+    store.pin = b64_encode(&dpapi_protect(&token, Some(new_pin.as_bytes()))?);
+    write_lock_store(&app, Some(&store))?;
+    Ok(true)
+}
+
+/// Turn the lock off (the current PIN is always required
+/// first): the whole credential is removed from config.json.
+#[tauri::command]
+fn lock_disable(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    pin: String,
+) -> Result<bool, String> {
+    let Some(store) = read_lock_store(&app) else {
+        return Ok(false);
+    };
+    if unlock_token(&store, &pin).is_none() {
+        return Ok(false);
+    }
+    write_lock_store(&app, None)?;
+    *state.lock_configured.lock().unwrap() = false;
+    *state.app_locked.lock().unwrap() = false;
+    refresh_tray_menu(&app, &state);
+    Ok(true)
+}
+
+/// Run a WinRT consent-verifier call on a dedicated thread
+/// with its own COM apartment: Tauri's command threads are
+/// not guaranteed one, and the verifier's prompt is hosted by
+/// a system process, so blocking this thread on the result is
+/// the documented desktop pattern (the caller thread waits on
+/// an event inside `join`, it does not spin).
+#[cfg(windows)]
+fn run_on_com_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        let inited = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let out = f();
+        if inited {
+            unsafe { CoUninitialize() };
+        }
+        out
+    })
+    .join()
+    .ok()
+}
+
+#[cfg(not(windows))]
+fn run_on_com_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let _ = f;
+    None
+}
+
+#[cfg(windows)]
+fn hello_available_blocking() -> bool {
+    use windows::Security::Credentials::UI::{
+        UserConsentVerifier, UserConsentVerifierAvailability,
+    };
+    use windows_future::Async;
+    (|| -> windows::core::Result<bool> {
+        let avail = UserConsentVerifier::CheckAvailabilityAsync()?.join()?;
+        Ok(avail == UserConsentVerifierAvailability::Available)
+    })()
+    .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn hello_available_blocking() -> bool {
+    false
+}
+
+/// The Hello prompt itself, bound to the main window through
+/// the consent-verifier interop (the plain statics call has
+/// no window to attach to from a desktop app). True only when
+/// the system reports the user Verified.
+#[cfg(windows)]
+fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier};
+    use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+    use windows_future::{Async, IAsyncOperation};
+    (|| -> windows::core::Result<bool> {
+        let interop: IUserConsentVerifierInterop =
+            windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
+        let message = windows::core::HSTRING::from("Buka kunci Sodium");
+        let op: IAsyncOperation<UserConsentVerificationResult> =
+            unsafe { interop.RequestVerificationForWindowAsync(hwnd, &message) }?;
+        Ok(op.join()? == UserConsentVerificationResult::Verified)
+    })()
+    .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn hello_verify_blocking(_hwnd: ()) -> bool {
+    false
+}
+
+/// Whether Windows Hello is set up on this device at all.
+/// Settings shows the Hello row disabled with an explanation
+/// when this is false, rather than hiding it.
+#[tauri::command]
+fn lock_hello_available() -> bool {
+    run_on_com_thread(hello_available_blocking).unwrap_or(false)
+}
+
+/// Arm the Hello opener: the PIN is required once, to recover
+/// the token, which is then re-encrypted with NO entropy into
+/// the second blob. From then on the OS verification is the
+/// only gate on that blob.
+#[tauri::command]
+fn lock_hello_setup(app: tauri::AppHandle, pin: String) -> Result<bool, String> {
+    let Some(mut store) = read_lock_store(&app) else {
+        return Ok(false);
+    };
+    let Some(token) = unlock_token(&store, &pin) else {
+        return Ok(false);
+    };
+    store.hello = Some(b64_encode(&dpapi_protect(&token, None)?));
+    store.hello_on = true;
+    write_lock_store(&app, Some(&store))?;
+    Ok(true)
+}
+
+/// Disarm Hello: the second blob is destroyed, not merely
+/// flagged off, so nothing recoverable without the PIN stays
+/// behind.
+#[tauri::command]
+fn lock_hello_disable(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(mut store) = read_lock_store(&app) {
+        store.hello = None;
+        store.hello_on = false;
+        write_lock_store(&app, Some(&store))?;
+    }
+    Ok(())
+}
+
+/// Open via Windows Hello: the system verification must
+/// succeed AND the no-entropy blob must decrypt to the token —
+/// either one alone is not enough.
+#[tauri::command]
+fn lock_hello_verify(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    let Some(store) = read_lock_store(&app) else {
+        return false;
+    };
+    if !store.hello_on {
+        return false;
+    }
+    let Some(blob_b64) = store.hello.clone() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        let Some(window) = state.main_window.lock().unwrap().clone() else {
+            return false;
+        };
+        let Ok(hwnd) = window.hwnd() else {
+            return false;
+        };
+        if !run_on_com_thread(move || hello_verify_blocking(hwnd)).unwrap_or(false) {
+            return false;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        return false;
+    }
+    let Some(blob) = b64_decode(&blob_b64) else {
+        return false;
+    };
+    dpapi_unprotect(&blob, None)
+        .map(|t| t.len() == 32)
+        .unwrap_or(false)
+}
+
+/// The UI pushes the auto-lock delay (minutes, 0 = off) at
+/// startup and on every change — the idle watcher thread
+/// reads it from here.
+#[tauri::command]
+fn set_lock_idle(state: State<'_, AppState>, minutes: u32) {
+    *state.lock_idle_minutes.lock().unwrap() = minutes;
+}
+
+/// The UI pushes its locked state so the idle watcher does
+/// not re-fire the lock event at a locked UI.
+#[tauri::command]
+fn set_app_locked(state: State<'_, AppState>, locked: bool) {
+    *state.app_locked.lock().unwrap() = locked;
+}
+
+/// Seconds since the last keyboard/mouse input anywhere in
+/// the system (GetLastInputInfo), the Rambox-style idle
+/// measure. Tick-count subtraction wraps correctly.
+#[cfg(windows)]
+fn system_idle_seconds() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    unsafe {
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if !GetLastInputInfo(&mut lii).as_bool() {
+            return 0;
+        }
+        (GetTickCount().wrapping_sub(lii.dwTime) / 1000) as u64
+    }
+}
+
+#[cfg(not(windows))]
+fn system_idle_seconds() -> u64 {
+    0
+}
+
+/// Auto-lock watcher: every ±30 s, when a PIN is configured,
+/// the app is not already locked, and the system has been
+/// idle past the configured delay, ask the UI to lock (the
+/// "lock-app" event — the UI owns the actual locking, like
+/// the tray's mute toggle).
+fn spawn_idle_watcher(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let state = app.state::<AppState>();
+        let minutes = *state.lock_idle_minutes.lock().unwrap();
+        if minutes == 0 {
+            continue;
+        }
+        if !*state.lock_configured.lock().unwrap() {
+            continue;
+        }
+        if *state.app_locked.lock().unwrap() {
+            continue;
+        }
+        if system_idle_seconds() >= (minutes as u64) * 60 {
+            let _ = app.emit_to(UI_LABEL, "lock-app", ());
+        }
+    });
 }
 
 /// Export the settings snapshot to a JSON file the user picks.
@@ -2796,6 +3470,10 @@ pub fn run() {
                             let _ = app.emit_to(UI_LABEL, "quick-switch", ());
                         } else if shortcut.key == Code::Comma && shortcut.mods == Modifiers::CONTROL {
                             let _ = app.emit_to(UI_LABEL, "shortcut-settings", ());
+                        } else if shortcut.key == Code::KeyL
+                            && shortcut.mods == (Modifiers::ALT | Modifiers::SHIFT)
+                        {
+                            let _ = app.emit_to(UI_LABEL, "lock-app", ());
                         } else if let Some(idx) = shortcut_index(shortcut.key) {
                             let _ = app.emit_to(UI_LABEL, "shortcut-switch", idx);
                         }
@@ -2871,6 +3549,17 @@ pub fn run() {
                     .tray_ok
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            // App lock (v0.15.0): seed the in-memory configured
+            // flag from the credential store (the tray menu's
+            // Kunci Sodium item and the idle watcher read it),
+            // then start the auto-lock watcher. The tray menu
+            // was built before this seeding, so rebuild it once
+            // with the real lock state.
+            if read_lock_store(app.handle()).is_some() {
+                *state.lock_configured.lock().unwrap() = true;
+                refresh_tray_menu(app.handle(), &state);
+            }
+            spawn_idle_watcher(app.handle().clone());
             Ok(())
         })
         // Allow notification requests (unanswered, WebView2 denies
@@ -2921,7 +3610,18 @@ pub fn run() {
             set_adblock_script,
             set_adblock_enabled,
             notifications_list,
-            notifications_clear
+            notifications_clear,
+            lock_status,
+            lock_setup,
+            lock_verify,
+            lock_change,
+            lock_disable,
+            lock_hello_available,
+            lock_hello_setup,
+            lock_hello_disable,
+            lock_hello_verify,
+            set_lock_idle,
+            set_app_locked
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

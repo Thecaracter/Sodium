@@ -475,3 +475,27 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
   .settingsNav{flex-direction:row;width:auto;border-right:0;border-bottom:1px solid var(--border);padding:8px 0;overflow-x:auto;overflow-y:hidden}
   .setSection{padding:12px 0 0}
 }
+
+/* App lock (v0.15.0): full-screen gate in the UI webview.
+   Not a panel — no scrim, no dismiss path; it sits above
+   every other UI layer and the service webviews behind it
+   are hidden from Rust while it is up. */
+#lockScreen{position:fixed;inset:0;background:var(--bg);z-index:90;display:flex;align-items:center;justify-content:center}
+#lockScreen[hidden]{display:none}
+.lockCard{display:flex;flex-direction:column;align-items:center;gap:12px;width:min(320px,calc(100vw - 48px));max-height:calc(100vh - 48px);overflow-y:auto;padding:24px 0;text-align:center}
+.lockCard .naTile{margin:0}
+.lockCard h1{font-size:20px;margin:0}
+#lockPin{width:200px;padding:10px 14px;font-size:18px;text-align:center;letter-spacing:6px}
+#lockPin.shake{animation:shakeX .3s ease}
+@keyframes shakeX{0%,100%{transform:translateX(0)}25%{transform:translateX(-7px)}50%{transform:translateX(6px)}75%{transform:translateX(-3px)}}
+.lockMsg{font-size:12.5px;color:var(--danger-text);line-height:1.5;margin:0;min-height:0}
+.lockLink{background:none;border:0;color:var(--muted);font-size:12.5px;cursor:pointer;text-decoration:underline;text-underline-offset:3px;padding:2px}
+.lockLink:hover{color:var(--text)}
+.lockForgotText{font-size:12px;color:var(--muted);line-height:1.55;margin:0}
+.lockBtnRow{margin:10px 0 12px}
+.lockPinRow{flex-wrap:wrap;margin-top:10px}
+.lockPinRow input{flex:1;min-width:130px}
+.lockNote{font-size:12px;line-height:1.55;margin-top:12px}
+@media (prefers-reduced-motion: reduce){
+  #lockPin.shake{animation:none}
+}

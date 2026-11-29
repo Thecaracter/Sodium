@@ -238,12 +238,41 @@
               </div>
               <p class="muted muteNote">Mode Senyap menenangkan semua layanan: permintaan izin notifikasi dijawab ditolak dan lencana belum-dibaca disembunyikan. Panel notifikasi tetap mencatat semuanya, jadi tidak ada yang hilang. Setelan notifikasi tiap layanan tidak diubah dan kembali berlaku saat Mode Senyap berakhir. Catatan: layanan yang izin notifikasinya sudah terlanjur diberikan — misalnya WhatsApp — bisa tetap memunculkan pemberitahuan Windows sampai layanannya dimuat ulang.</p>
             </div>
-            <div class="comingSoon">
-              <div class="setLabel">Segera hadir</div>
-              <div class="soonRow">
-                <span class="soonName">Kunci Aplikasi PIN <span class="mgPill">Segera hadir</span></span>
-                <span class="soonDesc">Mengunci aplikasi dengan PIN.</span>
+            <div class="setGroup" id="lockGroup">
+              <div class="setLabel">Kunci Aplikasi</div>
+              <label class="mgSetItem"><span>Kunci aplikasi dengan PIN</span><input type="checkbox" id="lockOnToggle"/></label>
+              <div id="lockControls" hidden>
+                <div class="setRow lockBtnRow">
+                  <button id="lockChangeBtn" class="btnGhost">Ubah PIN</button>
+                  <button id="lockNowBtn" class="btnGhost">Kunci sekarang</button>
+                </div>
+                <label class="mgSetItem"><span>Kunci otomatis saat tidak aktif</span>
+                  <select id="lockAutoSel" aria-label="Kunci otomatis setelah tidak aktif selama">
+                    <option value="0">Nonaktif</option>
+                    <option value="1">1 menit</option>
+                    <option value="5">5 menit</option>
+                    <option value="15">15 menit</option>
+                    <option value="30">30 menit</option>
+                    <option value="60">60 menit</option>
+                  </select>
+                </label>
+                <label class="mgSetItem"><span>Buka dengan Windows Hello</span><input type="checkbox" id="lockHelloToggle"/></label>
+                <p class="setHelp" id="lockHelloNote" hidden></p>
+                <p class="setHelp">Lupa PIN? Bila Windows Hello aktif, buka kunci dengan Hello lalu atur PIN baru di sini. Bila tidak, satu-satunya jalan adalah mengatur ulang dari luar aplikasi: tutup Sodium, buka berkas <b>config.json</b> di folder data aplikasi (<b>%APPDATA%\id.sodium.desktop</b>), hapus kunci <b>sodium.lock</b>, lalu buka Sodium lagi — kunci menjadi nonaktif dan sesi login semua layanan tetap utuh, karena sesi tersimpan di folder profil masing-masing, bukan di berkas itu.</p>
               </div>
+              <div id="lockPinForm" hidden>
+                <div class="setRow lockPinRow">
+                  <input id="lockOldPin" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="PIN lama" aria-label="PIN lama" hidden/>
+                  <input id="lockNewPin" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="PIN baru (4–6 digit)" aria-label="PIN baru"/>
+                  <input id="lockNewPin2" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="Ulangi PIN baru" aria-label="Ulangi PIN baru"/>
+                </div>
+                <p class="mgWarn" id="lockFormErr" hidden></p>
+                <div class="setRow lockBtnRow">
+                  <button id="lockFormSave" class="btnPrimary">Simpan</button>
+                  <button id="lockFormCancel" class="btnGhost">Batal</button>
+                </div>
+              </div>
+              <p class="muted lockNote">Kunci aplikasi menghalangi orang yang menatap layar: saat terkunci, layanan disembunyikan dan pemberitahuan Windows dibisukan, tetapi layanan tetap berjalan di latar. Ini bukan enkripsi — sesi login tiap layanan tersimpan di folder profil di perangkat ini dan tetap bisa dibaca siapa pun yang punya akses ke berkas PC. PIN tidak pernah disimpan: yang tersimpan hanya token acak yang terenkripsi dengan PIN Anda. Bila PIN lupa dan Windows Hello tidak aktif, kunci hanya bisa diatur ulang dengan menghapusnya dari berkas config.json (sesi login tidak hilang).</p>
             </div>
           </div>
         </section>
@@ -498,6 +527,23 @@
   </div>
 
   <datalist id="groupNames"></datalist>
+
+  <!-- App lock screen (v0.15.0): a full overlay in the UI
+       webview — NOT a .picker panel, so it has no Esc /
+       outside-click exit. The service webviews are hidden
+       from Rust (set_services_visible) before it appears. -->
+  <div id="lockScreen" hidden>
+    <div class="lockCard">
+      <div class="naTile">Na</div>
+      <h1>Sodium terkunci</h1>
+      <input id="lockPin" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="PIN" aria-label="PIN"/>
+      <p class="lockMsg" id="lockMsg" hidden></p>
+      <button id="lockUnlockBtn" class="btnPrimary">Buka</button>
+      <button id="lockHelloBtn" class="btnGhost" hidden>Buka dengan Windows Hello</button>
+      <button id="lockForgot" class="lockLink">Lupa PIN</button>
+      <p class="lockForgotText" id="lockForgotText" hidden>Buka dengan Windows Hello bila aktif. Bila tidak, kunci hanya bisa diatur ulang dari luar aplikasi — petunjuk lengkapnya ada di Pengaturan → Umum, bagian Kunci Aplikasi. Sesi login Anda tidak hilang.</p>
+    </div>
+  </div>
 
 <script src="icons.js"></script>
 <script src="main.js"></script>
