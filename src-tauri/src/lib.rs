@@ -1201,7 +1201,7 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
 /// are handled by the tray icon's on_menu_event regardless of
 /// which menu instance is attached, so replacing the menu
 /// does not disturb the handler.
-fn make_tray_menu(app: &tauri::AppHandle, muted: bool) -> tauri::Result<tauri::menu::Menu> {
+fn make_tray_menu(app: &tauri::AppHandle, muted: bool) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem};
     let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium", true, None::<&str>)?;
     let mute_item = CheckMenuItem::with_id(
@@ -1723,7 +1723,7 @@ fn set_global_mute(app: tauri::AppHandle, state: State<'_, AppState>, muted: boo
     if flipped {
         if let Some(tray) = app.tray_by_id("main-tray") {
             if let Ok(menu) = make_tray_menu(&app, muted) {
-                let _ = tray.set_menu(menu);
+                let _ = tray.set_menu(Some(menu));
             }
         }
     }

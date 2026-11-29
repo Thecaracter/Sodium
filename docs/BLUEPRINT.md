@@ -1248,3 +1248,4 @@ Batas jujur (tertulis juga di teks keterangan UI):
   melewati API halaman tetap tidak tercatat di panel
   (celah lama sejak v0.10.0) — Mode Senyap tidak
   memperbaikinya dan tidak memperburuknya.
+- Perbaikan compile pasca-commit awal v0.13.0: build CI branch gagal E0107 karena tipe kembalian `make_tray_menu` ditulis `tauri::menu::Menu` tanpa generic — diperbaiki menjadi `Menu<tauri::Wry>` (runtime bawaan `AppHandle`), dan panggilan `TrayIcon::set_menu` di `set_global_mute` dibungkus `Some(menu)` sesuai signature tauri 2.12.7 yang menerima `Option<M: ContextMenu>` (cacat kedua ini tertutup error pertama di log CI).
