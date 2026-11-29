@@ -1897,3 +1897,7 @@ ditahan, sisanya diumumkan), bukan memindahkan unduhan
 ke pemilik yang abadi. Bila proses Sodium sendiri mati
 di tengah unduhan, unduhannya tetap hilang seperti
 sebelumnya.
+
+## 32. v0.16.2 — Layout baris unduhan disamakan
+
+Masukan Agung dari pemakaian v0.16.0: baris unduhan yang sedang berjalan tampil lebih jelas daripada baris selesai/riwayat — di baris riwayat nama file kepotong oleh tiga tombol teks (Buka file / Buka folder / Hapus). Perubahan UI saja, tanpa Rust: baris riwayat memakai struktur baris berjalan (`dlRowCol` — nama file selebar baris di atas, meta di bawah, aksi rata kanan). Tombol "Buka file" dihapus; membuka file sekarang dengan mengklik nama file (kelas `dlNameLink`: hover warna aksen + garis bawah halus, `role="button"` + tabindex + Enter/Space — hanya bila berkasnya ada; baris "Berkas tidak ditemukan" tetap teks biasa). "Buka folder" dan "Hapus" menjadi tombol ikon saja (`dlIconBtn` 28×28, ikon folder dan tempat sampah bergaya Feather yang sama dengan panel lain, lengkap `title` + `aria-label`); kondisi tampil dan perilakunya identik dengan tombol teks sebelumnya. Baris unduhan berjalan tidak berubah sama sekali.

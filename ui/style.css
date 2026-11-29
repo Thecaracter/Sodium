@@ -124,7 +124,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .dlRingTrack{stroke:var(--border-strong)}
 .dlRingFill{stroke:var(--accent);stroke-linecap:round;stroke-dasharray:100.53;stroke-dashoffset:100.53}
 /* Running rows stack name / meta / bar / actions; history
-   rows keep the horizontal .dlRow shape. */
+   rows use the same stack minus the bar. */
 .dlRowCol{flex-direction:column;align-items:stretch;gap:7px}
 .dlBar{height:5px;border-radius:3px;background:var(--border-strong);overflow:hidden}
 .dlBarFill{height:100%;border-radius:3px;background:var(--accent);transition:width .25s var(--ease-out)}
@@ -134,6 +134,16 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .dlActBtn{background:var(--panel);border:1px solid var(--border-strong);border-radius:8px;color:var(--text);font:inherit;font-size:12px;font-weight:600;padding:4px 10px;cursor:pointer}
 .dlActBtn:hover{background:var(--raised)}
 .dlActBtn[disabled]{opacity:.45;cursor:default}
+/* History-row actions are icon-only (folder / trash), sized
+   like the Kelola list's .mgAct buttons, with the text
+   buttons' panel chrome so they sit naturally beside
+   Jeda/Batal. A history row's name is the open-file action:
+   .dlNameLink marks the rows whose file is still there. */
+.dlIconBtn{width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:8px;border:1px solid var(--border-strong);background:var(--panel);color:var(--text);cursor:pointer;padding:0}
+.dlIconBtn:hover{background:var(--raised)}
+.dlIconBtn.danger:hover{background:var(--danger-bg);color:var(--danger-text)}
+.dlNameLink{cursor:pointer}
+.dlNameLink:hover{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
 .dlRow.stale{opacity:.55}
 .dlStatusFail{color:var(--danger-text)}
 .dlStatusMuted{color:var(--muted)}

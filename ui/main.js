@@ -2780,6 +2780,23 @@ function dlActBtn(label, fn) {
   return b;
 }
 
+// Icon-only actions for history rows (folder / trash),
+// Feather paths drawn the same way as MG_ICONS/QUICK_ICONS.
+const DL_ICONS = {
+  folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  trash: '<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>',
+};
+function dlIconBtn(icon, cls, label, fn) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "dlIconBtn" + (cls ? " " + cls : "");
+  b.title = label;
+  b.setAttribute("aria-label", label);
+  b.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + DL_ICONS[icon] + "</svg>";
+  b.addEventListener("click", fn);
+  return b;
+}
+
 function renderDownloads() {
   const list = el("dlList");
   list.innerHTML = "";
@@ -2864,14 +2881,36 @@ function renderDownloads() {
     }
     const status = d.status || "completed";
     const missing = d.path ? dlExist.get(d.path) === false : false;
+    // History rows share the running rows' stacked shape:
+    // the name gets the full row width instead of being
+    // squeezed by three text buttons. There is no "Buka
+    // file" button anymore — clicking the name opens the
+    // file — and folder / delete are icon-only buttons on
+    // the actions row, where Jeda/Batal sit on running rows.
     const row = document.createElement("div");
-    row.className = "dlRow" + (missing ? " stale" : "");
+    row.className = "dlRow dlRowCol" + (missing ? " stale" : "");
     const info = document.createElement("div");
     info.className = "dlInfo";
     const name = document.createElement("div");
     name.className = "dlName";
     name.textContent = d.name;
-    if (d.path) name.title = d.path;
+    // The name opens the file whenever the file is actually
+    // there — any status (a failed row's partial file counts);
+    // a missing file's name stays plain text.
+    const canOpen = !!d.path && !missing;
+    if (canOpen) {
+      name.classList.add("dlNameLink");
+      name.title = "Buka file";
+      name.setAttribute("role", "button");
+      name.tabIndex = 0;
+      const openIt = () => invoke("open_file", { path: d.path }).catch(() => {});
+      name.addEventListener("click", openIt);
+      name.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openIt(); }
+      });
+    } else if (d.path) {
+      name.title = d.path;
+    }
     const meta = document.createElement("div");
     meta.className = "dlMeta";
     let metaText = sourceName(d.source)
@@ -2885,14 +2924,10 @@ function renderDownloads() {
     info.append(name, meta);
     const acts = document.createElement("div");
     acts.className = "dlActs";
-    if (status === "completed" && !missing) {
-      const open = dlActBtn("Buka file", () => invoke("open_file", { path: d.path }).catch(() => {}));
-      const folder = dlActBtn("Buka folder", () => invoke("reveal_file", { path: d.path }).catch(() => {}));
-      acts.append(open, folder);
-    } else if (status === "failed" && d.path && !missing) {
-      acts.appendChild(dlActBtn("Buka folder", () => invoke("reveal_file", { path: d.path }).catch(() => {})));
+    if ((status === "completed" && !missing) || (status === "failed" && d.path && !missing)) {
+      acts.appendChild(dlIconBtn("folder", "", "Buka folder", () => invoke("reveal_file", { path: d.path }).catch(() => {})));
     }
-    acts.appendChild(dlActBtn("Hapus", () => {
+    acts.appendChild(dlIconBtn("trash", "danger", "Hapus", () => {
       downloads = downloads.filter(x => x !== d);
       saveDownloads();
       renderDownloads();
