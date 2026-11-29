@@ -1697,3 +1697,114 @@ penyempurnaan + perbaikan, tanpa kemampuan baru.
   versi ini, supaya riwayat lama tidak membanjiri lencana.
   Entri gagal/dibatalkan tidak ikut dihitung — yang dihitung
   hanya hasil unduhan yang selesai.
+
+## 30. Catatan v0.16.0 (29 Nov 2026) — Quick Switcher jadi command palette (Opsi B)
+
+Quick Switcher (Alt+Space) naik kelas menjadi command
+palette penuh di panel yang sama (`#quickPanel`, `.picker`,
+`openPanel`/`closePanels` — tidak ada panel baru, tidak
+ada pintasan baru, **lib.rs tidak disentuh sama sekali**).
+Judul panel menjadi "Perintah & layanan", placeholder
+kolom "Ketik untuk mencari layanan atau perintah…".
+Seluruh pekerjaan di `ui/main.js` + sedikit
+`ui/index.html`/`ui/style.css`. Riset: `riset-ui-quick-
+switcher-command-palette-2026-11-29.md`, Opsi B.
+
+- **Pencocokan fuzzy** (`fuzzyMatch`, JS murni tanpa
+  dependensi): subsequence case-insensitive berskor —
+  persis nama (100000) > prefix (50000) > substring
+  bersambung (30000) > hit batas kata (setelah spasi /
+  tanda hubung / garis miring, atau pada sambungan
+  huruf<->angka; +4000 per hit) > tersebar (diperingkat
+  oleh kerapatan run +1200/huruf, dikurangi rentang,
+  awalan, dan panjang teks). Huruf yang cocok ditebalkan
+  (elemen `<b>`: aksen pada nama, terang pada keterangan
+  kelompok). Layanan dicocokkan ke nama dulu, nama
+  kelompok sebagai bidang cadangan (penalti datar 20000);
+  perintah ke label dulu, kata kunci alias Inggris
+  sebagai cadangan (penalti sama) — hit nama/label selalu
+  menang atas bidang cadangan. Hasil datar: layanan
+  (urut skor) lalu perintah (urut skor), **dibatasi 12
+  baris** pada mode pencarian. Mode telusur (query
+  kosong) dan enumerasi (`>` tanpa query) tidak dibatasi
+  — keduanya daftar yang memang digulir di dalam panel,
+  dan gerbang fit panel (max-height + scroll internal)
+  tidak berubah.
+- **Registri perintah** (`quickCommands()`, dibangun
+  ulang tiap render agar label/ketersediaan tidak basi):
+  Pengaturan (Ctrl+, ditampilkan di baris); Kunci Sodium
+  (Alt+Shift+L; hanya bila PIN terkonfigurasi); Mode
+  Senyap nyala/mati — label mengikuti keadaan efektif dan
+  aksinya membalik keadaan efektif (`toggleMuteEffective`:
+  mematikan mengakhiri senyap manual DAN menonaktifkan
+  Jadwal Tenang yang sedang aktif — bisa dinyalakan lagi
+  di Pengaturan → Umum; menyalakan = senyap manual sampai
+  dimatikan, pola item tray); Buka Notifikasi
+  (`openInbox`); Buka Unduhan (`openDownloads` — badan
+  penangan tombol unduhan yang difaktorkan keluar, pola
+  yang sama seperti `startGroup`); Cek update sekarang
+  (`checkUpdate(true)`); Muat ulang layanan aktif (hanya
+  bila ada layanan aktif); Tambah layanan… (`openPicker`);
+  Ekspor konfigurasi… / Impor konfigurasi…; Mulai
+  kelompok [satu baris per kelompok yang punya anggota]
+  lewat `startGroup(name)` — logika tombol konfirmasi
+  panel kelompok yang difaktorkan keluar, dipakai
+  bersama; Buka split view / Keluar dari split view
+  (masing-masing hanya saat berlaku); Sembunyikan ke
+  tray (`window.close()` dari webview UI — wry
+  meneruskannya ke `DestroyWindow`, yang dicegat
+  `CloseRequested` Rust dan menjadi sembunyi ke tray,
+  persis tombol tutup jendela). Setiap baris perintah
+  berikon SVG goresan dan keterangan jenis bergaya
+  `qGroup` yang ada ("Perintah" / "Aksi · Kelompok");
+  keterangan layanan menjadi "Layanan · <kelompok>" /
+  "Layanan". Baris layanan nonaktif tetap membuka menu
+  konteksnya (bukan pindah); pil "Aktif" + titik hidup
+  seperti sebelumnya.
+- **Prefiks `>`** memaksa mode perintah: query sesudah
+  `>` hanya mencari perintah; `>` sendirian mengenumerasi
+  seluruh registri menurut urutan registri. Tanpa prefiks,
+  layanan + perintah dicari bersama.
+- **Query kosong**: Pengaturan tetap pertama (kebiasaan
+  sejak v0.12.0), lalu "Terakhir dipakai" hingga 5
+  layanan — `sodium.lastActive` + `recentUse`, urutan
+  pemakaian sesi di memori yang dicatat `switchTo` pada
+  kedua titik penulisan `lastActive`-nya (jalur normal
+  dan jalur tukar split) — lalu sisa daftar layanan.
+  Perintah lain tidak muncul sebelum ada ketikan.
+- **Aksi per layanan lewat footer tombol cepat**: saat
+  baris layanan terpilih, footer menampilkan
+  `P pin · D nonaktifkan · R muat ulang · S pendamping
+  split · E kelola` (label P/D mengikuti keadaan:
+  lepas pin / aktifkan). P = `togglePin`, D =
+  `setServiceDisabled` (jalur menu konteks yang sama,
+  palette tidak menutup, daftar dirender ulang dengan
+  seleksi tetap pada layanan itu), R = invoke
+  `reload_service`, S = jalur "Buka di panel kanan" menu
+  konteks verbatim (palette menutup — ia membuka langkah
+  berikutnya), E = `openEditDialog` (palette menutup).
+  **Keputusan pemicu**: huruf aksi hanya hidup saat
+  kolom cari KOSONG. Alasannya: kelima huruf itu juga
+  karakter query biasa (P di "WhatsApp", E hampir di
+  mana-mana), jadi skema apa pun yang membuat huruf polos
+  sekaligus mengetik dan bertindak akan menelan ketikan
+  secara tak terduga. Dengan query kosong panel adalah
+  daftar telusur — terakhir dipakai dulu, lalu semua
+  layanan — sehingga setiap layanan terjangkau panah
+  saja dan huruf bisa menjadi perintah; begitu mengetik
+  dimulai, huruf kembali menjadi teks dan footer berhenti
+  menawarkannya. R hanya ditawarkan untuk layanan aktif:
+  `reload_service` di Rust hanya memuat ulang layanan
+  aktif dan tidak ada jalur muat ulang per layanan tanpa
+  Rust baru. Footer petunjuk selalu terlihat:
+  `↑↓ pilih · Enter buka · Esc tutup · > perintah`
+  ditambah daftar aksi cepat di kanan saat berlaku.
+- **Batas jujur** (sama seperti risetnya): palette tidak
+  mencari atau bertindak di dalam halaman layanan (tidak
+  ada lompat ke chat/pesan tertentu), bukan launcher
+  sistem (tidak ada kalkulator/file/web), dan pintasan
+  Ctrl+K TIDAK ditambahkan — Alt+Space tetap satu-satunya
+  pintu, karena Ctrl+K akan menaungi pencarian di dalam
+  Telegram Web. Saat terkunci palette tetap tidak bisa
+  dibuka (gerbang `openPanel` + penjaga `appLocked` pada
+  listener `quick-switch`, tidak diubah).

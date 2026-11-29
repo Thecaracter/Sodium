@@ -1076,6 +1076,16 @@ function positionPill(instant) {
 nav.addEventListener("scroll", () => positionPill(true));
 window.addEventListener("resize", () => positionPill(true));
 
+// Session usage order for the command palette's "Terakhir
+// dipakai" (v0.16.0): service ids, most recent first, kept
+// in memory only — the persisted sodium.lastActive written
+// alongside every call below seeds it across restarts (the
+// boot restore switches to that service first).
+let recentUse = [];
+function noteRecentUse(id) {
+  recentUse = [id, ...recentUse.filter(x => x !== id)].slice(0, 12);
+}
+
 async function switchTo(s) {
   if (disabled.has(s.id)) return;
   if (linkPopupOpen) await closeLinkPopup();
@@ -1097,6 +1107,7 @@ async function switchTo(s) {
     saveSplitPrefs();
     activeId = s.id;
     localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
+    noteRecentUse(s.id);
     el("activeName").textContent = s.name;
     render();
     showZoom();
@@ -1104,6 +1115,7 @@ async function switchTo(s) {
   }
   activeId = s.id; render();
   localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
+  noteRecentUse(s.id);
   el("activeName").textContent = s.name;
   el("welcome").style.display = "none";
   let openedOk = false;
@@ -2835,15 +2847,20 @@ function renderDownloads() {
   }
 }
 
-el("dlBtn").addEventListener("click", () => {
-  if (!dlPanel.hidden) { closePanels(); return; }
-  // Opening the drawer marks every completed download as
-  // seen (v0.15.1): the badge count clears.
+// Opening the downloads drawer, shared by the top-bar
+// button and the command palette (v0.16.0). Opening marks
+// every completed download as seen (v0.15.1): the badge
+// count clears.
+function openDownloads() {
   markDlSeen();
   renderDlBtn();
   renderDownloads();
   refreshDlExistence();
   openPanel(dlPanel);
+}
+el("dlBtn").addEventListener("click", () => {
+  if (!dlPanel.hidden) { closePanels(); return; }
+  openDownloads();
 });
 el("dlClose").addEventListener("click", closePanels);
 el("dlMenuBtn").addEventListener("click", () => {
@@ -3907,28 +3924,271 @@ async function openGroupPanel(name) {
   await openPanel(groupPanel);
 }
 el("groupCancel").addEventListener("click", closePanels);
-el("groupStart").addEventListener("click", async () => {
-  if (!groupCtx) return;
-  const members = services.filter(s => groupOf(s) === groupCtx && !disabled.has(s.id));
+// Starting a group, shared by the group panel's confirm
+// button and the command palette's "Mulai kelompok …"
+// rows (v0.16.0): every enabled member starts hidden, then
+// the first one is switched to. switch_service's own
+// eviction trims the alive set to the "Hidup bareng" limit.
+async function startGroup(name) {
+  const members = services.filter(s => groupOf(s) === name && !disabled.has(s.id));
   await closePanels();
   for (const m of members) {
     if (m.id === activeId) continue;
     try { await invoke("start_service_hidden", { id: m.id, url: m.url }); } catch { /* ignore */ }
   }
   if (members.length) switchTo(members[0]);
-});
+}
+el("groupStart").addEventListener("click", () => { if (groupCtx) startGroup(groupCtx); });
 
-// Quick switcher (Alt+Space, arriving from Rust as a global
-// shortcut while the window is focused): a centred panel listing
-// every service — tile icon, name, group caption, an "Aktif" pill
-// for the current service and an accent dot for services whose
-// webview is alive. Type to filter by name or group; arrows +
-// Enter or a click switch.
+// Command palette (v0.16.0; the Quick Switcher grown up):
+// Alt+Space (arriving from Rust as a global shortcut while
+// the window is focused) opens one centred panel that finds
+// SERVICES and runs app COMMANDS. Matching is a scored,
+// case-insensitive subsequence ("fuzzy") — exact name >
+// prefix > word boundary > scattered, with plain substring
+// caught as a contiguous run — and the matched letters are
+// bolded in the row. A leading ">" forces command-only mode.
+// With an empty query the panel is a browse list: the
+// Settings command first (the habit since v0.12.0), then up
+// to five most recently used services, then the rest of the
+// list. Every command rides a path that already exists (a
+// UI function or an invoke) — the palette adds no Rust
+// surface at all. Per-service quick actions live in the
+// footer; see quickActionKeys for their trigger rule.
 const quickList = el("quickList");
 const quickSearch = el("quickSearch");
-let quickRows = []; // { svc, row } entries currently shown (post-filter)
+const quickActs = el("quickActs");
+let quickRows = []; // { svc | cmd, row } entries currently shown (post-filter)
 let quickSel = 0;
 let quickAlive = new Set();
+const QUICK_MAX_RESULTS = 12;
+
+// --- Fuzzy matching ------------------------------------------
+// { score, positions } for query in text (both already
+// lowercased), or null when query is not a subsequence of
+// text. Tiers: an exact match towers over everything, a
+// prefix over a contiguous substring, that over hits on
+// word boundaries (after a space / hyphen / slash, or at a
+// letter<->digit seam), and scattered hits score by how
+// tight and how early they land.
+function fuzzyMatch(query, text) {
+  if (!query) return { score: 0, positions: [] };
+  if (query === text) {
+    return { score: 100000, positions: [...text].map((_, i) => i) };
+  }
+  const positions = [];
+  let ti = 0;
+  for (let qi = 0; qi < query.length; qi++) {
+    let found = -1;
+    while (ti < text.length) {
+      if (text[ti] === query[qi]) { found = ti; ti++; break; }
+      ti++;
+    }
+    if (found < 0) return null;
+    positions.push(found);
+  }
+  let score = 0;
+  if (text.startsWith(query)) score += 50000;
+  else if (text.includes(query)) score += 30000;
+  let boundary = 0, runs = 0;
+  for (let i = 0; i < positions.length; i++) {
+    const p = positions[i];
+    if (i > 0 && p === positions[i - 1] + 1) runs++;
+    if (p === 0) { boundary++; continue; }
+    const prev = text[p - 1], cur = text[p];
+    if (/[\s\-_/]/.test(prev) || (/\d/.test(cur) && !/\d/.test(prev)) || (/\d/.test(prev) && !/\d/.test(cur))) boundary++;
+  }
+  score += boundary * 4000 + runs * 1200;
+  const span = positions[positions.length - 1] - positions[0] + 1;
+  score -= (span - query.length) * 150 + positions[0] * 100 + text.length;
+  return { score, positions };
+}
+
+// A fragment of `text` with the matched characters wrapped
+// in <b>. Positions index the original text; matching ran
+// on its lowercase form (same length for the names and
+// labels Sodium deals with).
+function highlightedText(text, positions) {
+  const frag = document.createDocumentFragment();
+  if (!positions || !positions.length) {
+    frag.appendChild(document.createTextNode(text));
+    return frag;
+  }
+  const set = new Set(positions);
+  let run = "", runBold = null;
+  const flush = () => {
+    if (!run) return;
+    if (runBold) {
+      const b = document.createElement("b");
+      b.textContent = run;
+      frag.appendChild(b);
+    } else {
+      frag.appendChild(document.createTextNode(run));
+    }
+    run = "";
+  };
+  for (let i = 0; i < text.length; i++) {
+    const bold = set.has(i);
+    if (runBold === null || bold === runBold) { run += text[i]; runBold = bold; }
+    else { flush(); run = text[i]; runBold = bold; }
+  }
+  flush();
+  return frag;
+}
+
+// --- Command registry ----------------------------------------
+// Stroke icons for command rows, drawn the same way as the
+// gear the Settings row has always used.
+function quickIcon(inner) {
+  return '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + "</svg>";
+}
+const QUICK_ICONS = {
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+  bell: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+  update: '<circle cx="12" cy="12" r="10"/><polyline points="16 12 12 8 8 12"/><line x1="12" y1="16" x2="12" y2="8"/>',
+  reload: '<polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  export: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
+  import: '<line x1="12" y1="3" x2="12" y2="15"/><polyline points="7 10 12 15 17 10"/><line x1="5" y1="21" x2="19" y2="21"/>',
+  play: '<polygon points="5 3 19 12 5 21 5 3"/>',
+  split: '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="12" y1="3" x2="12" y2="21"/>',
+  single: '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>',
+  tray: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
+};
+
+// Group names worth a "Mulai kelompok" command: the stored
+// order first, then any group only services know about —
+// and only groups that actually have a member (starting an
+// empty group would do nothing).
+function quickGroupNames() {
+  const out = [];
+  const push = (name) => {
+    if (name && !out.some(x => sameGroupName(x, name))) out.push(name);
+  };
+  for (const g of groups) if (services.some(s => sameGroupName(groupOf(s), g))) push(canonicalGroup(g));
+  for (const s of services) push(groupOf(s));
+  return out;
+}
+
+// The palette's Mode Senyap command flips the EFFECTIVE
+// state (its label promises exactly that): turning off ends
+// the manual silence AND switches off a Jadwal Tenang that
+// is active right now — it can be re-enabled in Pengaturan
+// → Umum. Turning on starts the manual until-off silence,
+// the same gesture as the tray item.
+function toggleMuteEffective() {
+  if (muteOnNow()) {
+    if (muteEff.sched) muteCfg.schedOn = false;
+    muteCfg.manualOn = false;
+    muteCfg.manualUntil = 0;
+    saveMuteCfg();
+    evaluateMute();
+    paintMuteSettings();
+  } else {
+    startManualMute("on");
+  }
+}
+
+// The v1 command registry, rebuilt on every render so
+// state-dependent labels (Mode Senyap) and availability
+// (Kunci only when a PIN exists, split only when it can
+// apply) are never stale. `keywords` carries the English
+// aliases; `shortcut` is display-only — the real shortcuts
+// live in Rust's focus_shortcuts and the UI fallbacks.
+function quickCommands() {
+  const cmds = [];
+  cmds.push({
+    id: "settings", label: "Pengaturan", caption: "Perintah",
+    keywords: "settings preferences setelan konfigurasi options",
+    shortcut: "Ctrl+,", icon: QUICK_ICONS.gear,
+    run: async () => { await closePanels(); await openSettings(); },
+  });
+  if (lockConfigured) cmds.push({
+    id: "lock", label: "Kunci Sodium", caption: "Perintah",
+    keywords: "lock kunci pin gembok lock app",
+    shortcut: "Alt+Shift+L", icon: QUICK_ICONS.lock,
+    run: async () => { await closePanels(); await lockApp(); },
+  });
+  cmds.push({
+    id: "mute", label: muteOnNow() ? "Matikan Mode Senyap" : "Nyalakan Mode Senyap", caption: "Perintah",
+    keywords: "mute unmute senyap quiet diam bisukan notifikasi silent",
+    icon: QUICK_ICONS.moon,
+    run: async () => { await closePanels(); toggleMuteEffective(); },
+  });
+  cmds.push({
+    id: "inbox", label: "Buka Notifikasi", caption: "Perintah",
+    keywords: "notifications inbox notifikasi laci pemberitahuan",
+    icon: QUICK_ICONS.bell,
+    run: async () => { await closePanels(); await openInbox(); },
+  });
+  cmds.push({
+    id: "downloads", label: "Buka Unduhan", caption: "Perintah",
+    keywords: "downloads download unduhan unduh berkas file",
+    icon: QUICK_ICONS.download,
+    run: async () => { await closePanels(); openDownloads(); },
+  });
+  cmds.push({
+    id: "update", label: "Cek update sekarang", caption: "Perintah",
+    keywords: "update check pembaruan versi terbaru upgrade periksa",
+    icon: QUICK_ICONS.update,
+    run: async () => { await closePanels(); await checkUpdate(true); },
+  });
+  if (activeId) cmds.push({
+    id: "reload", label: "Muat ulang layanan aktif", caption: "Perintah",
+    keywords: "reload refresh muat ulang segarkan restart",
+    icon: QUICK_ICONS.reload,
+    run: async () => { await closePanels(); invoke("reload_service").catch(() => {}); },
+  });
+  cmds.push({
+    id: "add", label: "Tambah layanan…", caption: "Perintah",
+    keywords: "add new tambah layanan baru service",
+    icon: QUICK_ICONS.plus,
+    run: async () => { await closePanels(); openPicker(); },
+  });
+  cmds.push({
+    id: "export", label: "Ekspor konfigurasi…", caption: "Perintah",
+    keywords: "export ekspor backup cadangan simpan konfigurasi",
+    icon: QUICK_ICONS.export,
+    run: async () => { await closePanels(); await exportConfig(); },
+  });
+  cmds.push({
+    id: "import", label: "Impor konfigurasi…", caption: "Perintah",
+    keywords: "import impor restore pulihkan konfigurasi",
+    icon: QUICK_ICONS.import,
+    run: async () => { await closePanels(); await importConfig(); },
+  });
+  for (const name of quickGroupNames()) cmds.push({
+    id: "group:" + name, label: "Mulai kelompok " + name, caption: "Aksi · Kelompok",
+    keywords: "mulai kelompok grup group start jalankan " + name.toLowerCase(),
+    icon: QUICK_ICONS.play,
+    run: async () => { await startGroup(name); },
+  });
+  if (splitGateOk && activeId && !splitOn) cmds.push({
+    id: "split-enter", label: "Buka split view", caption: "Perintah",
+    keywords: "split view buka dua panel pendamping berdampingan",
+    icon: QUICK_ICONS.split,
+    run: async () => { await closePanels(); await enterSplit(); },
+  });
+  if (splitOn) cmds.push({
+    id: "split-exit", label: "Keluar dari split view", caption: "Perintah",
+    keywords: "split view keluar tutup selesai single",
+    icon: QUICK_ICONS.single,
+    run: async () => { await closePanels(); await exitSplit(); },
+  });
+  cmds.push({
+    id: "tray", label: "Sembunyikan ke tray", caption: "Perintah",
+    keywords: "tray hide sembunyikan minimize perkecil latar",
+    icon: QUICK_ICONS.tray,
+    // window.close() in the UI webview lands in Rust's
+    // CloseRequested, which hides to the tray — the same
+    // path as the window's own close button.
+    run: async () => { await closePanels(); window.close(); },
+  });
+  return cmds;
+}
 
 async function openQuickSwitch() {
   try {
@@ -3941,112 +4201,177 @@ async function openQuickSwitch() {
   quickSearch.focus();
 }
 
-function renderQuickList(q) {
-  const query = (q || "").trim().toLowerCase();
+function quickServiceEntry(s, namePos, groupPos) {
+  const row = document.createElement("div");
+  row.className = "qRow" + (disabled.has(s.id) ? " off" : "");
+  // Listbox semantics (v0.8.6): the container is role=listbox
+  // in the markup, rows are options, and paintQuickSel keeps
+  // aria-selected + the search input's aria-activedescendant
+  // in step with the visual selection.
+  row.setAttribute("role", "option");
+  row.id = "qrow-" + s.id;
+  row.setAttribute("aria-selected", "false");
+  const tile = document.createElement("span");
+  tile.className = "tileIcon qTile";
+  if (s.img) {
+    const im = document.createElement("img");
+    im.className = "svcImg"; im.src = s.img; im.alt = "";
+    const f = imgFilter(s); if (f) im.style.filter = f;
+    // Same broken-favicon fallback as the sidebar.
+    im.onerror = () => {
+      im.replaceWith(iconVisual(s, 20));
+      if (s.color) tile.style.background = s.color;
+    };
+    tile.appendChild(im);
+  } else {
+    if (s.color) tile.style.background = s.color;
+    tile.appendChild(iconVisual(s, 20));
+  }
+  const info = document.createElement("div");
+  info.className = "qInfo";
+  const nm = document.createElement("div");
+  nm.className = "qName";
+  nm.appendChild(highlightedText(s.name, namePos));
+  info.appendChild(nm);
+  const cap = document.createElement("div");
+  cap.className = "qGroup";
+  const g = groupOf(s);
+  if (g) {
+    cap.appendChild(document.createTextNode("Layanan · "));
+    const gs = document.createElement("span");
+    gs.appendChild(highlightedText(g, groupPos));
+    cap.appendChild(gs);
+  } else {
+    cap.textContent = "Layanan";
+  }
+  info.appendChild(cap);
+  row.append(tile, info);
+  if (quickAlive.has(s.id)) {
+    const dot = document.createElement("span");
+    dot.className = "qAlive";
+    dot.title = "Sedang hidup";
+    row.appendChild(dot);
+  }
+  if (s.id === activeId) {
+    const p = document.createElement("span");
+    p.className = "mgPill pin";
+    p.textContent = "Aktif";
+    row.appendChild(p);
+  }
+  return { svc: s, row };
+}
+
+function quickCommandEntry(c, labelPos) {
+  const row = document.createElement("div");
+  row.className = "qRow";
+  row.setAttribute("role", "option");
+  row.id = "qrow-cmd-" + c.id.replace(/[^a-z0-9-]/gi, "-");
+  row.setAttribute("aria-selected", "false");
+  const tile = document.createElement("span");
+  tile.className = "tileIcon qTile";
+  tile.innerHTML = quickIcon(c.icon);
+  const info = document.createElement("div");
+  info.className = "qInfo";
+  const nm = document.createElement("div");
+  nm.className = "qName";
+  nm.appendChild(highlightedText(c.label, labelPos));
+  const cap = document.createElement("div");
+  cap.className = "qGroup";
+  cap.textContent = c.caption;
+  info.append(nm, cap);
+  row.append(tile, info);
+  if (c.shortcut) {
+    const k = document.createElement("span");
+    k.className = "qKey";
+    k.textContent = c.shortcut;
+    row.appendChild(k);
+  }
+  return { cmd: c, row };
+}
+
+function renderQuickList(q, keepId) {
+  const raw = (q || "").trim();
+  const cmdMode = raw.startsWith(">");
+  const query = (cmdMode ? raw.slice(1).trim() : raw).toLowerCase();
   quickList.innerHTML = "";
   quickRows = [];
-  // Action row (v0.12.0): the Settings panel is a quick-switch
-  // destination too, shown when the query is empty or matches
-  // it. It rides the same row/selection machinery; svc is null
-  // and activateQuick branches on the action instead.
-  if (!query || "pengaturan".includes(query) || "settings".includes(query)) {
-    const row = document.createElement("div");
-    row.className = "qRow";
-    row.setAttribute("role", "option");
-    row.id = "qrow-settings";
-    row.setAttribute("aria-selected", "false");
-    const tile = document.createElement("span");
-    tile.className = "tileIcon qTile";
-    tile.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
-    const info = document.createElement("div");
-    info.className = "qInfo";
-    const nm = document.createElement("div");
-    nm.className = "qName";
-    nm.textContent = "Pengaturan";
-    const cap = document.createElement("div");
-    cap.className = "qGroup";
-    cap.textContent = "Buka panel pengaturan (Ctrl+,)";
-    info.append(nm, cap);
-    row.append(tile, info);
-    const entry = { svc: null, action: "settings", row };
-    row.addEventListener("click", () => activateQuick(entry));
-    row.addEventListener("mouseenter", () => {
+  const addRow = (entry) => {
+    entry.row.addEventListener("click", () => activateQuick(entry));
+    entry.row.addEventListener("mouseenter", () => {
       const i = quickRows.indexOf(entry);
       if (i >= 0) { quickSel = i; paintQuickSel(); }
     });
     quickRows.push(entry);
-    quickList.appendChild(row);
-  }
-  for (const s of services) {
-    if (query && !s.name.toLowerCase().includes(query) && !groupOf(s).toLowerCase().includes(query)) continue;
-    const row = document.createElement("div");
-    row.className = "qRow" + (disabled.has(s.id) ? " off" : "");
-    // Listbox semantics (v0.8.6): the container is role=listbox in
-    // the markup, rows are options, and paintQuickSel keeps
-    // aria-selected + the search input's aria-activedescendant in
-    // step with the visual selection.
-    row.setAttribute("role", "option");
-    row.id = "qrow-" + s.id;
-    row.setAttribute("aria-selected", "false");
-    const tile = document.createElement("span");
-    tile.className = "tileIcon qTile";
-    if (s.img) {
-      const im = document.createElement("img");
-      im.className = "svcImg"; im.src = s.img; im.alt = "";
-      const f = imgFilter(s); if (f) im.style.filter = f;
-      // Same broken-favicon fallback as the sidebar.
-      im.onerror = () => {
-        im.replaceWith(iconVisual(s, 20));
-        if (s.color) tile.style.background = s.color;
-      };
-      tile.appendChild(im);
-    } else {
-      if (s.color) tile.style.background = s.color;
-      tile.appendChild(iconVisual(s, 20));
+    quickList.appendChild(entry.row);
+  };
+  if (cmdMode && !query) {
+    // ">" alone enumerates the registry, in registry order.
+    for (const c of quickCommands()) addRow(quickCommandEntry(c, null));
+  } else if (!query) {
+    // Browse mode: Settings first, then up to five most
+    // recently used services (the persisted lastActive seeds
+    // the session order), then every remaining service.
+    const settings = quickCommands().find(c => c.id === "settings");
+    if (settings) addRow(quickCommandEntry(settings, null));
+    const recentIds = [];
+    for (const id of [localStorage.getItem("sodium.lastActive"), ...recentUse]) {
+      if (id && !recentIds.includes(id)) recentIds.push(id);
     }
-    const info = document.createElement("div");
-    info.className = "qInfo";
-    const nm = document.createElement("div");
-    nm.className = "qName";
-    nm.textContent = s.name;
-    info.appendChild(nm);
-    const g = groupOf(s);
-    if (g) {
-      const cap = document.createElement("div");
-      cap.className = "qGroup";
-      cap.textContent = g;
-      info.appendChild(cap);
+    const shown = new Set();
+    for (const id of recentIds.slice(0, 5)) {
+      const s = services.find(x => x.id === id);
+      if (s) { addRow(quickServiceEntry(s, null, null)); shown.add(s.id); }
     }
-    row.append(tile, info);
-    if (quickAlive.has(s.id)) {
-      const dot = document.createElement("span");
-      dot.className = "qAlive";
-      dot.title = "Sedang hidup";
-      row.appendChild(dot);
+    for (const s of services) {
+      if (!shown.has(s.id)) addRow(quickServiceEntry(s, null, null));
     }
-    if (s.id === activeId) {
-      const p = document.createElement("span");
-      p.className = "mgPill pin";
-      p.textContent = "Aktif";
-      row.appendChild(p);
+  } else {
+    // Search mode: fuzzy over services (name first, group
+    // name as the fallback field) and commands (label first,
+    // keywords as the fallback field). Services before
+    // commands, each by score; the fallback field carries a
+    // flat penalty so a name/label hit always outranks it.
+    const svcHits = [];
+    if (!cmdMode) {
+      services.forEach((s, idx) => {
+        const m = fuzzyMatch(query, s.name.toLowerCase());
+        if (m) { svcHits.push({ s, score: m.score, pos: m.positions, gPos: null, idx }); return; }
+        const g = groupOf(s);
+        if (g) {
+          const gm = fuzzyMatch(query, g.toLowerCase());
+          if (gm) svcHits.push({ s, score: gm.score - 20000, pos: null, gPos: gm.positions, idx });
+        }
+      });
+      svcHits.sort((a, b) => b.score - a.score || a.idx - b.idx);
     }
-    const entry = { svc: s, row };
-    row.addEventListener("click", () => activateQuick(entry));
-    row.addEventListener("mouseenter", () => {
-      const i = quickRows.indexOf(entry);
-      if (i >= 0) { quickSel = i; paintQuickSel(); }
+    const cmdHits = [];
+    quickCommands().forEach((c, idx) => {
+      const m = fuzzyMatch(query, c.label.toLowerCase());
+      if (m) { cmdHits.push({ c, score: m.score, pos: m.positions, idx }); return; }
+      const km = fuzzyMatch(query, c.keywords);
+      if (km) cmdHits.push({ c, score: km.score - 20000, pos: null, idx });
     });
-    quickRows.push(entry);
-    quickList.appendChild(row);
+    cmdHits.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const makers = [
+      ...svcHits.map(h => () => quickServiceEntry(h.s, h.pos, h.gPos)),
+      ...cmdHits.map(h => () => quickCommandEntry(h.c, h.pos)),
+    ].slice(0, QUICK_MAX_RESULTS);
+    for (const make of makers) addRow(make());
   }
   if (!quickRows.length) {
     const d = document.createElement("div");
     d.className = "dlEmpty";
-    d.textContent = "Tidak ada layanan yang cocok.";
+    d.textContent = cmdMode ? "Tidak ada perintah yang cocok." : "Tidak ada layanan atau perintah yang cocok.";
     quickList.appendChild(d);
   }
-  // Start on the active service when it is in the list.
-  quickSel = Math.max(0, quickRows.findIndex(r => r.svc && r.svc.id === activeId));
+  // Keep the acted-on row selected after an in-palette
+  // action re-render; otherwise start on the active service
+  // when it is in the list, else the first row.
+  let sel = keepId
+    ? quickRows.findIndex(r => (r.svc && "svc:" + r.svc.id === keepId) || (r.cmd && "cmd:" + r.cmd.id === keepId))
+    : -1;
+  if (sel < 0) sel = quickRows.findIndex(r => r.svc && r.svc.id === activeId);
+  quickSel = Math.max(0, sel);
   paintQuickSel();
 }
 
@@ -4060,15 +4385,73 @@ function paintQuickSel() {
       r.row.scrollIntoView({ block: "nearest" });
     }
   });
+  paintQuickFoot();
+}
+
+// Quick-action letters for the selected service row:
+// P pin, D nonaktifkan/aktifkan, R muat ulang, S pendamping
+// split, E kelola — the same paths as the right-click menu
+// and Kelola. The letters are live ONLY while the search
+// box is empty: every one of them is also an ordinary query
+// character (P in "WhatsApp", E almost everywhere), so any
+// scheme where a bare letter both types and acts would eat
+// keystrokes unpredictably. With an empty query the panel
+// is a browse list — recents first, then every service —
+// so each service is reachable by arrows alone and the
+// letters can be commands; the moment typing starts, the
+// letters are text again and the footer stops offering
+// them. R is offered only for the active service:
+// reload_service in Rust reloads the active service, and
+// there is no per-service reload path without new Rust.
+function quickActionKeys(entry) {
+  if (!entry || !entry.svc) return null;
+  if (quickSearch.value.trim() !== "") return null;
+  const s = entry.svc;
+  const acts = [
+    { key: "p", label: pinned.has(s.id) ? "lepas pin" : "pin" },
+    { key: "d", label: disabled.has(s.id) ? "aktifkan" : "nonaktifkan" },
+  ];
+  if (s.id === activeId) acts.push({ key: "r", label: "muat ulang" });
+  if (splitGateOk && !disabled.has(s.id) && s.id !== activeId && !(splitOn && s.id === companionId)) {
+    acts.push({ key: "s", label: "pendamping split" });
+  }
+  acts.push({ key: "e", label: "kelola" });
+  return acts;
+}
+
+function paintQuickFoot() {
+  const acts = quickActionKeys(quickRows[quickSel]);
+  if (!acts) { quickActs.hidden = true; quickActs.textContent = ""; return; }
+  quickActs.textContent = acts.map(a => a.key.toUpperCase() + " " + a.label).join(" · ");
+  quickActs.hidden = false;
+}
+
+async function runQuickAction(entry, key) {
+  const s = entry.svc;
+  if (key === "p") {
+    togglePin(s);
+    renderQuickList(quickSearch.value, "svc:" + s.id);
+  } else if (key === "d") {
+    await setServiceDisabled(s, !disabled.has(s.id));
+    renderQuickList(quickSearch.value, "svc:" + s.id);
+  } else if (key === "r") {
+    invoke("reload_service").catch(() => {});
+  } else if (key === "s") {
+    // The right-click "Buka di panel kanan" path, verbatim.
+    await closePanels();
+    if (!activeId) { switchTo(s); return; }
+    if (!splitOn) await enterSplit(false);
+    if (!splitOn) return; // the gate failed between render and keypress
+    if (companionId !== s.id) await setCompanion(s);
+  } else if (key === "e") {
+    await closePanels();
+    await openEditDialog(s);
+  }
 }
 
 async function activateQuick(entry) {
   if (!entry) return;
-  if (entry.action === "settings") {
-    await closePanels();
-    await openSettings();
-    return;
-  }
+  if (entry.cmd) { await entry.cmd.run(); return; }
   const s = entry.svc;
   await closePanels();
   // Disabled services open their menu instead, like a sidebar click.
@@ -4087,6 +4470,17 @@ quickSearch.addEventListener("keydown", (e) => {
   } else if (e.key === "Enter") {
     e.preventDefault();
     activateQuick(quickRows[quickSel]);
+  } else if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && e.key.length === 1) {
+    // Quick-action letters (see quickActionKeys): keydown
+    // runs before the character lands in the input, so the
+    // empty-query check still sees the pre-keystroke value.
+    const entry = quickRows[quickSel];
+    const acts = quickActionKeys(entry);
+    const key = e.key.toLowerCase();
+    if (acts && acts.some(a => a.key === key)) {
+      e.preventDefault();
+      runQuickAction(entry, key);
+    }
   }
 });
 

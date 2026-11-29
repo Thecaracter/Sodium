@@ -381,10 +381,14 @@
 
   <div id="quickPanel" class="picker" hidden>
     <div class="pickerHead">
-      <h2>Ganti layanan</h2>
-      <input id="quickSearch" placeholder="Ketik nama layanan…" aria-label="Cari layanan" role="combobox" aria-expanded="true" aria-controls="quickList" aria-autocomplete="list"/>
+      <h2>Perintah &amp; layanan</h2>
+      <input id="quickSearch" placeholder="Ketik untuk mencari layanan atau perintah…" aria-label="Cari layanan atau perintah" role="combobox" aria-expanded="true" aria-controls="quickList" aria-autocomplete="list"/>
     </div>
-    <div id="quickList" role="listbox" aria-label="Daftar layanan"></div>
+    <div id="quickList" role="listbox" aria-label="Daftar perintah dan layanan"></div>
+    <div class="quickFoot">
+      <span>↑↓ pilih · Enter buka · Esc tutup · &gt; perintah</span>
+      <span id="quickActs" class="quickActs" hidden></span>
+    </div>
   </div>
 
   <div id="groupPanel" class="picker" hidden>
