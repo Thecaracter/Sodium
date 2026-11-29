@@ -227,6 +227,15 @@ struct AppState {
     /// its per-webview state, so a re-created webview is
     /// observed again.
     dl_observed: Mutex<HashSet<String>>,
+    /// True while the link popup was asked to close but is
+    /// being kept alive (hidden) because one of its downloads
+    /// is still in flight (v0.16.1): a DownloadOperation dies
+    /// with its webview — the same reason a downloading
+    /// service cannot be evicted — so destroying the popup
+    /// would orphan the download mid-flight. The popup is
+    /// closed for real when its last tracked download leaves
+    /// dl_ops (see settle_popup_close).
+    popup_close_deferred: std::sync::atomic::AtomicBool,
     /// The main window, created in the setup hook as a plain `tauri::Window`
     /// (not a WebviewWindow) because only `Window` can host child webviews
     /// via `add_child`.
@@ -1093,13 +1102,33 @@ fn ensure_bridge_attached(app: &tauri::AppHandle, state: &AppState, id: &str) {
 /// exists). Called everywhere a webview is destroyed —
 /// eviction, close_service, close_webview, popup close —
 /// next to clear_bridge_state.
-fn clear_download_state(state: &AppState, label: &str, source: &str) {
+///
+/// The UI hears about every dropped entry first
+/// (v0.16.1, "download-orphaned"): a dropped operation can
+/// never report again, so without the event the drawer's
+/// row would sit on "downloading" forever, its Jeda /
+/// Batal aimed at an id Rust no longer holds — exactly
+/// the frozen-popup-download bug this event exists to
+/// prevent.
+fn clear_download_state(app: &tauri::AppHandle, state: &AppState, label: &str, source: &str) {
     state.dl_observed.lock().unwrap().remove(label);
-    state
-        .dl_ops
-        .lock()
-        .unwrap()
-        .retain(|_, e| e.source != source);
+    let dropped: Vec<String> = {
+        let map = state.dl_ops.lock().unwrap();
+        map.iter()
+            .filter(|(_, e)| e.source == source)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    for id in &dropped {
+        let _ = app.emit_to(UI_LABEL, "download-orphaned", id.clone());
+    }
+    if !dropped.is_empty() {
+        state
+            .dl_ops
+            .lock()
+            .unwrap()
+            .retain(|_, e| e.source != source);
+    }
 }
 
 /// Attach the download observer (v0.14.0) to one webview
@@ -1258,6 +1287,7 @@ fn register_download(
         emit_download_progress(&state_app, &id, true);
         if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
             remove_dl_op(&state_app, &id);
+            settle_popup_close(&state_app);
             return Ok(());
         }
         // INTERRUPTED: why decides what happens to the entry.
@@ -1280,6 +1310,7 @@ fn register_download(
                 remove_dl_op(&state_app, &id);
             }
         }
+        settle_popup_close(&state_app);
         Ok(())
     }));
     let mut token = Default::default();
@@ -1292,6 +1323,39 @@ fn register_download(
 fn remove_dl_op(app: &tauri::AppHandle, id: &str) {
     let state = app.state::<AppState>();
     state.dl_ops.lock().unwrap().remove(id);
+}
+
+/// Finish a deferred link-popup close (v0.16.1): the popup
+/// was asked to close while one of its downloads was in
+/// flight, so it was only hidden (see close_link_popup).
+/// Once its last tracked download has left dl_ops, destroy
+/// it for real. Called from the observer's state handler —
+/// the one place entries leave on state changes — and a
+/// no-op unless a close is actually deferred.
+fn settle_popup_close(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if !state
+        .popup_close_deferred
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    if state
+        .dl_ops
+        .lock()
+        .unwrap()
+        .values()
+        .any(|e| e.source == "link-popup")
+    {
+        return;
+    }
+    state
+        .popup_close_deferred
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    if let Some(wv) = app.get_webview(POPUP_LABEL) {
+        let _ = wv.close();
+    }
+    clear_download_state(app, &state, POPUP_LABEL, "link-popup");
 }
 
 /// Short Indonesian label for an interrupt reason (v0.14.0),
@@ -1434,8 +1498,19 @@ fn emit_download_progress(app: &tauri::AppHandle, id: &str, force: bool) {
 /// (v0.14.0) — the shared body of the Batal / Jeda / Lanjut
 /// commands. The state handler hears about the result and
 /// does the bookkeeping; the commands themselves only call.
+///
+/// Since v0.16.1 the call REPORTS its outcome: an unknown
+/// id (the entry is gone — its source webview was destroyed
+/// and the handle dropped) or a failed COM call (the
+/// operation is dead) comes back as Err, so the UI can tell
+/// the user and retire its row instead of the click landing
+/// nowhere, silently, forever.
 #[cfg(target_os = "windows")]
-fn with_dl_op(state: &AppState, id: &str, f: impl Fn(&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation)) {
+fn with_dl_op(
+    state: &AppState,
+    id: &str,
+    f: impl Fn(&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation) -> Result<(), String>,
+) -> Result<(), String> {
     let op = {
         state
             .dl_ops
@@ -1444,42 +1519,80 @@ fn with_dl_op(state: &AppState, id: &str, f: impl Fn(&webview2_com::Microsoft::W
             .get(id)
             .map(|e| e.op.0.clone())
     };
-    if let Some(op) = op {
-        f(&op);
+    match op {
+        Some(op) => f(&op),
+        None => Err("Unduhan sudah tidak berjalan.".to_string()),
     }
 }
 
 /// Cancel one in-flight download (v0.14.0). The operation
 /// turns INTERRUPTED / USER_CANCELED, the observer reports
-/// "cancelled" and drops the entry.
+/// "cancelled" and drops the entry. When the call itself
+/// fails (v0.16.1) the stored entry is dropped here too —
+/// a dead handle must not keep vouching for the download
+/// (eviction protection, the live-id set) — and the error
+/// still reaches the UI so it can retire its row: Batal
+/// always makes the row go away.
 #[tauri::command]
-fn download_cancel(state: State<'_, AppState>, id: String) {
+fn download_cancel(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    with_dl_op(&state, &id, |op| {
-        let _ = unsafe { op.Cancel() };
-    });
+    {
+        let r = with_dl_op(&state, &id, |op| {
+            unsafe { op.Cancel() }.map_err(|e| e.to_string())
+        });
+        if r.is_err() {
+            state.dl_ops.lock().unwrap().remove(&id);
+            // No state change will follow from a dead
+            // operation, so a deferred popup close that was
+            // waiting on this entry must settle here.
+            settle_popup_close(&app);
+        }
+        return r;
+    }
+    #[cfg(not(target_os = "windows"))]
+    return Err("Unduhan tidak didukung di platform ini.".to_string());
 }
 
 /// Pause one in-flight download (v0.14.0). The operation
 /// turns INTERRUPTED / USER_PAUSED and KEEPS its observer
 /// entry, so Lanjut can resume this very download.
 #[tauri::command]
-fn download_pause(state: State<'_, AppState>, id: String) {
+fn download_pause(state: State<'_, AppState>, id: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    with_dl_op(&state, &id, |op| {
-        let _ = unsafe { op.Pause() };
+    return with_dl_op(&state, &id, |op| {
+        unsafe { op.Pause() }.map_err(|e| e.to_string())
     });
+    #[cfg(not(target_os = "windows"))]
+    return Err("Unduhan tidak didukung di platform ini.".to_string());
 }
 
 /// Resume one paused or interrupted download (v0.14.0).
 /// Only meaningful while WebView2 reports CanResume for it;
 /// the UI only offers the button then.
 #[tauri::command]
-fn download_resume(state: State<'_, AppState>, id: String) {
+fn download_resume(state: State<'_, AppState>, id: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    with_dl_op(&state, &id, |op| {
-        let _ = unsafe { op.Resume() };
+    return with_dl_op(&state, &id, |op| {
+        unsafe { op.Resume() }.map_err(|e| e.to_string())
     });
+    #[cfg(not(target_os = "windows"))]
+    return Err("Unduhan tidak didukung di platform ini.".to_string());
+}
+
+/// Ids of the downloads Rust still holds a live operation
+/// for (v0.16.1). The downloads drawer reconciles its
+/// running rows against this set when it opens: a row
+/// whose id is absent has no operation behind it anymore
+/// (its source webview is gone) and is retired as
+/// interrupted instead of hanging in "Sedang berjalan"
+/// forever.
+#[tauri::command]
+fn download_live_ids(state: State<'_, AppState>) -> Vec<String> {
+    state.dl_ops.lock().unwrap().keys().cloned().collect()
 }
 
 /// Forget one tracked download without touching it
@@ -2086,7 +2199,7 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
                 // Eviction can no longer pick a downloading
                 // service, so this is belt-and-braces today —
                 // but a stale op must never outlive its webview.
-                clear_download_state(state, &v, id_from_label(&v));
+                clear_download_state(app, state, &v, id_from_label(&v));
                 state.alive_mru.lock().unwrap().retain(|l| l != &v);
             }
             None => break,
@@ -2168,6 +2281,12 @@ async fn open_link_popup(
         .ok_or("main window missing")?;
     let parsed = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
     *state.link_open.lock().unwrap() = true;
+    // The popup is wanted again (v0.16.1): any deferred
+    // close standing from a download still running in it
+    // is cancelled — the webview stays in use.
+    state
+        .popup_close_deferred
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     let active = state.active.lock().unwrap().clone();
     if let Some(active_label) = &active {
         if let Some(wv) = app.get_webview(active_label) {
@@ -2221,16 +2340,45 @@ async fn open_link_popup(
 
 /// Close the link popup and bring the service layout back
 /// (single mode or both split panes, via the layout pass).
+///
+/// A popup with a download in flight is NOT destroyed
+/// (v0.16.1): the DownloadOperation dies with its webview —
+/// the same fact that exempts a downloading service from
+/// eviction — so destroying it here orphaned the download:
+/// its handle was dropped by clear_download_state, no
+/// terminal event could ever reach the UI, and the
+/// drawer's row froze mid-download with Jeda / Batal
+/// calling into nothing. Instead the popup is only hidden
+/// and the close is deferred; settle_popup_close destroys
+/// it once its last download leaves dl_ops.
 #[tauri::command]
 fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
     *state.link_open.lock().unwrap() = false;
+    let popup_busy = state
+        .dl_ops
+        .lock()
+        .unwrap()
+        .values()
+        .any(|e| e.source == "link-popup");
+    if popup_busy {
+        state
+            .popup_close_deferred
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(wv) = app.get_webview(POPUP_LABEL) {
+            let _ = wv.hide();
+        }
+        if let Some(window) = state.main_window.lock().unwrap().clone() {
+            layout_services(&app, &state, &window);
+        }
+        return;
+    }
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.close();
     }
     // The popup webview is destroyed: its download-observer
     // registration must not outlive it, or a re-opened popup
     // would never be observed again (v0.14.0).
-    clear_download_state(&state, POPUP_LABEL, "link-popup");
+    clear_download_state(&app, &state, POPUP_LABEL, "link-popup");
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
@@ -2289,7 +2437,8 @@ fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
     // The webview is gone, so its downloads die with it
     // (v0.14.0): drop their observer entries rather than
     // leaving Batal / Jeda / Lanjut aimed at a dead object.
-    clear_download_state(&state, &label, &id);
+    // The UI is told about each dropped entry (v0.16.1).
+    clear_download_state(&app, &state, &label, &id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
@@ -2339,7 +2488,7 @@ fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
     clear_bridge_state(&state, &id);
     // Same download-observer cleanup as close_service
     // (v0.14.0): the webview is gone, its downloads with it.
-    clear_download_state(&state, &label, &id);
+    clear_download_state(&app, &state, &label, &id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
@@ -3616,6 +3765,7 @@ pub fn run() {
             download_cancel,
             download_pause,
             download_resume,
+            download_live_ids,
             download_forget,
             files_exist,
             load_config,

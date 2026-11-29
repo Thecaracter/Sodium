@@ -1808,3 +1808,92 @@ switcher-command-palette-2026-11-29.md`, Opsi B.
   Telegram Web. Saat terkunci palette tetap tidak bisa
   dibuka (gerbang `openPanel` + penjaga `appLocked` pada
   listener `quick-switch`, tidak diubah).
+
+## 31. Catatan v0.16.1 (30 Nov 2026) — Unduhan popup menggantung diperbaiki
+
+Bug nyata dari pemakaian Agung: unduh
+`AdenixBrowser-Setup-latest.exe` dari popup tautan
+(sumber "Popup link") berhenti di 14%, dan Jeda serta
+Batal diklik tanpa efek apa pun — barisnya menggantung
+di "Sedang berjalan" selamanya. Audit menemukan rantai
+tiga cacat yang saling mengunci:
+
+- **Popup tidak dilindungi.** Perlindungan eviksi
+  v0.14.0 hanya memetakan sumber unduhan ke label
+  layanan, jadi sumber "link-popup" memang tidak pernah
+  mengecualikan apa pun — dan `close_link_popup`
+  menghancurkan webview popup tanpa syarat, padahal
+  operasi unduhan mati bersama webview-nya (fakta yang
+  sama yang membuat layanan pengunduh kebal eviksi).
+  Menutup popup sesudah mengunduh — alur yang paling
+  wajar — langsung mengyatimkan unduhannya.
+- **Handle dibuang diam-diam.** `clear_download_state`
+  membuang entri `dl_ops` sumber itu tanpa memberi tahu
+  UI. Sesudahnya tidak ada lagi peristiwa terminal yang
+  bisa sampai: `emit_download_progress` berhenti di
+  pencarian peta yang gagal, jadi baris UI membeku pada
+  keadaan terakhir ("downloading", persen dan kecepatan
+  terakhir), dan penghitung pill tidak pernah selesai.
+- **Perintah memang no-op struktural.** `with_dl_op`
+  tidak melakukan apa-apa bila id tidak ditemukan;
+  command Jeda/Lanjut/Batal mengembalikan `()` dan
+  menelan HRESULT (`let _ =`); tombol UI memanggil
+  `invoke(...).catch(() => {})`. Tidak ada satu pun
+  jalur umpan balik — kliknya mati secara harfiah.
+
+Hipotesis yang gugur dalam audit: ketidakcocokan id
+(id konsisten ujung ke ujung — entrinya yang hilang,
+bukan salah alamat), lampiran ganda pengamat (klaim
+`dl_observed` sudah sinkron sebelum `with_webview`,
+pola perbaikan v0.14.1), dan ketersediaan metode COM
+(`Cancel`/`Pause`/`Resume`/`CanResume` semuanya ada di
+antarmuka dasar `ICoreWebView2DownloadOperation` pada
+webview2-com-sys 0.39.1 terkunci, bindings.rs:13264–
+13282, dan sudah bekerja untuk unduhan layanan sejak
+v0.14.0).
+
+Perbaikan:
+
+- **Tutup popup ditunda selama unduhannya berjalan**
+  (`popup_close_deferred` di AppState): `close_link_popup`
+  kini hanya menyembunyikan popup dan memulihkan tata
+  letak; penghancuran sungguhan terjadi di
+  `settle_popup_close`, dipanggil dari handler
+  `StateChanged` pengamat (dan dari jalur gagal
+  `download_cancel`) begitu entri "link-popup" terakhir
+  meninggalkan `dl_ops`. Membuka tautan baru membatalkan
+  penundaan — popup dipakai lagi, unduhan di dalamnya
+  tetap hidup (unduhan WebView2 selamat dari navigasi).
+  Unduhan yang dijeda menahan popup tetap hidup
+  tersembunyi, persis semantik perlindungan layanannya.
+- **`clear_download_state` kini bersuara**: setiap entri
+  yang dibuang lebih dulu diumumkan sebagai peristiwa
+  `download-orphaned` (muatan: id). Berlaku untuk semua
+  jalur penghancuran — tutup layanan dan `close_webview`
+  kini juga tidak bisa meninggalkan baris zombie bila
+  layanan ditutup di tengah unduhan.
+- **Command melaporkan hasil**: `with_dl_op` dan
+  `download_cancel`/`download_pause`/`download_resume`
+  mengembalikan `Result<(), String>` — id tak dikenal
+  dan COM yang gagal menjadi Err. `download_cancel`
+  yang gagal sekaligus membuang entrinya (handle mati
+  tidak boleh terus menjamin unduhan hantu) dan
+  menyelesaikan penundaan popup yang menunggu entri itu.
+- **UI menutup lingkarannya**: peristiwa
+  `download-orphaned` memensiunkan baris berjalan ke
+  riwayat sebagai Gagal — "Sumber unduhan ditutup"
+  (`retireOrphanedDownload`, penghitung pill ikut
+  diselesaikan); Jeda/Lanjut yang gagal memunculkan
+  toast; Batal yang gagal memensiunkan barisnya sendiri
+  sebagai Dibatalkan — Batal selalu menyingkirkan baris.
+  Terakhir, membuka laci menjalankan rekonsiliasi
+  `download_live_ids`: baris berjalan yang id-nya tidak
+  lagi dipegang Rust dipensiunkan di tempat.
+
+Batas jujur: unduhan tetap terikat umur webview
+sumbernya — perbaikan ini membuat ikatan itu tidak bisa
+lagi diputus diam-diam dari jalur UI mana pun (popup
+ditahan, sisanya diumumkan), bukan memindahkan unduhan
+ke pemilik yang abadi. Bila proses Sodium sendiri mati
+di tengah unduhan, unduhannya tetap hilang seperti
+sebelumnya.

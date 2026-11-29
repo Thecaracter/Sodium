@@ -2712,6 +2712,54 @@ window.__TAURI__.event.listen("download-progress", (e) => {
   if (!dlPanel.hidden) renderDownloads();
 });
 
+// Retire a running row whose Rust-side operation is gone
+// for good (v0.16.1). Two roads lead here: Rust emits
+// "download-orphaned" when it drops a tracked download
+// because its source webview was destroyed, and the
+// drawer-open reconciliation below reaches the same
+// conclusion from download_live_ids. Either way the row
+// moves to history as failed — never a zombie sitting in
+// "Sedang berjalan" with buttons aimed at nothing (the
+// frozen popup download: before this fix, closing the
+// link popup dropped the operation silently and Jeda /
+// Batal became clicks that did nothing, forever).
+function retireOrphanedDownload(id, status, reason) {
+  const prev = runningDownloads.get(id);
+  if (!prev) return;
+  runningDownloads.delete(id);
+  // download-finished will never arrive for this one, so
+  // settle the pill counter here like it does there.
+  activeDownloads = Math.max(0, activeDownloads - 1);
+  if (activeDownloads === 0) el("dlPill").hidden = true;
+  downloads.unshift({
+    name: prev.name || "file", path: prev.path || "",
+    source: prev.source || "", time: Date.now(),
+    status, size: null, reason: reason || "",
+  });
+  saveDownloads();
+  renderDlBtn();
+  renderDlPill();
+  if (!dlPanel.hidden) renderDownloads();
+}
+window.__TAURI__.event.listen("download-orphaned", (e) => {
+  retireOrphanedDownload(String(e.payload || ""), "failed", "Sumber unduhan ditutup");
+});
+
+// Reconciliation when the drawer opens (v0.16.1): ask
+// Rust which downloads it still holds a live operation
+// for and retire every running row that is not among
+// them. Belt-and-braces next to the orphaned event — a
+// row whose operation vanished through any path is
+// caught here at the latest when the user looks.
+async function reconcileRunningDownloads() {
+  const live = await invoke("download_live_ids").catch(() => null);
+  if (!Array.isArray(live)) return;
+  const liveSet = new Set(live.map(String));
+  for (const id of [...runningDownloads.keys()]) {
+    if (!liveSet.has(id)) retireOrphanedDownload(id, "failed", "Sumber unduhan ditutup");
+  }
+}
+
 async function refreshDlExistence() {
   const paths = [...new Set(downloads.map(d => d.path).filter(Boolean))];
   if (!paths.length) return;
@@ -2785,12 +2833,19 @@ function renderDownloads() {
       const acts = document.createElement("div");
       acts.className = "dlActs";
       if (r.status === "downloading") {
-        acts.appendChild(dlActBtn("Jeda", () => invoke("download_pause", { id: r.id }).catch(() => {})));
+        acts.appendChild(dlActBtn("Jeda", () => invoke("download_pause", { id: r.id })
+          .catch(() => showToast("Jeda gagal — unduhan sudah tidak berjalan."))));
       }
       if ((r.status === "paused" || r.status === "interrupted") && r.canResume) {
-        acts.appendChild(dlActBtn("Lanjut", () => invoke("download_resume", { id: r.id }).catch(() => {})));
+        acts.appendChild(dlActBtn("Lanjut", () => invoke("download_resume", { id: r.id })
+          .catch(() => showToast("Lanjut gagal — unduhan sudah tidak bisa dilanjutkan."))));
       }
-      acts.appendChild(dlActBtn("Batal", () => invoke("download_cancel", { id: r.id }).catch(() => {})));
+      // Batal always retires the row (v0.16.1): when Rust
+      // reports the operation is already gone, the row is
+      // retired locally as cancelled instead of the click
+      // landing nowhere.
+      acts.appendChild(dlActBtn("Batal", () => invoke("download_cancel", { id: r.id })
+        .catch(() => retireOrphanedDownload(r.id, "cancelled", ""))));
       row.append(info, bar, acts);
       list.appendChild(row);
     }
@@ -2856,6 +2911,7 @@ function openDownloads() {
   renderDlBtn();
   renderDownloads();
   refreshDlExistence();
+  reconcileRunningDownloads();
   openPanel(dlPanel);
 }
 el("dlBtn").addEventListener("click", () => {
