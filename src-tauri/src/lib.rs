@@ -918,9 +918,10 @@ fn bridge_str(v: &serde_json::Value, key: &str, max: usize) -> String {
 /// Handle one raw bridge message from one service's page. The
 /// page is untrusted: the payload is size-capped before
 /// parsing, the version and type must match the known
-/// report shapes ("notif", and the v0.10.1 liveness
-/// "hello"), and every field is type-checked and clamped.
-/// Anything else is dropped silently.
+/// report shapes ("notif", the v0.10.1 liveness "hello",
+/// and the v0.12.2 drawer outside-click "pagepointer"), and
+/// every field is type-checked and clamped. Anything else
+/// is dropped silently.
 fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     if text.len() > 8192 {
         return;
@@ -963,6 +964,24 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
             // contact was already counted in the handler
             // closure; there is nothing else to do with it
             // until the v0.11.0 panel surfaces liveness.
+        }
+        Some("pagepointer") => {
+            // Outside-click signal for the notification
+            // drawer (v0.12.2): the page reports its
+            // pointerdowns (throttled page-side to one per
+            // 500 ms), but a press only means "close the
+            // drawer" while the drawer is actually open. The
+            // gate lives here because the page is never told
+            // the drawer's state. Drawer open: the UI hears
+            // about it and closes the drawer through
+            // closePanels — the same path as the X button
+            // and Escape — so the pushed service rect is
+            // restored by set_inbox_open(false) exactly as
+            // usual. Drawer closed: dropped right here, no
+            // emit, no side effects.
+            if *state.inbox_open.lock().unwrap() {
+                let _ = app.emit_to(UI_LABEL, "page-pointer", ());
+            }
         }
         _ => {}
     }

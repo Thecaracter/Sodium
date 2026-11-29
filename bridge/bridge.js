@@ -30,6 +30,12 @@
 //     proof of life — it lets the host distinguish "script
 //     never ran" from "handler never registered")
 //   { v: 1, t: "notif", title: "...", body: "..." }
+//   { v: 1, t: "pagepointer" }   (v0.12.2: a pointerdown
+//     somewhere on the page, throttled here to at most one
+//     per 500 ms. It is the outside-click signal for the
+//     notification drawer: Rust acts on it only while the
+//     drawer is open and drops it otherwise. The page is
+//     never told the drawer's state — the gate is Rust-side.)
 // Strings are length-capped here and re-clamped in Rust; the
 // page is untrusted input either way.
 //
@@ -114,4 +120,35 @@
       }
     }
   } catch (e) { /* leave the native method alone */ }
+
+  // ------------------------------------------------------------
+  // Outside-click signal for the notification drawer
+  // (v0.12.2). The drawer leaves the service visible and
+  // clickable beside it, but clicks on this page land in a
+  // native webview whose events the UI can never see — so
+  // the page reports its own pointerdowns and Rust decides
+  // what they mean. Rust ignores the report entirely unless
+  // the drawer is open; then the UI closes the drawer
+  // through its normal close path (the same one the X
+  // button and Escape use). The page is never told whether
+  // the drawer is open: the gate lives in Rust, and this
+  // listener runs the same on every page.
+  //
+  // Throttled to at most one report per 500 ms: a second
+  // press inside the window could only repeat a close the
+  // first one already triggered. The event itself is never
+  // touched — the closing click still lands on the page,
+  // exactly as a click outside a drawer should. Clicks
+  // inside iframes happen in child documents and do not
+  // reach this listener; that gap is known and accepted.
+  // ------------------------------------------------------------
+  var lastPointerAt = 0;
+  try {
+    document.addEventListener("pointerdown", function () {
+      var now = Date.now();
+      if (now - lastPointerAt < 500) return;
+      lastPointerAt = now;
+      post({ v: 1, t: "pagepointer" });
+    }, true);
+  } catch (e) { /* no signal: the drawer keeps its X / Esc */ }
 })();

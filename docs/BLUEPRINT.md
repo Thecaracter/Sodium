@@ -1076,3 +1076,65 @@ kelompok, konfirmasi, menu konteks, dsb.) tetap
 berfungsi. Pintu masuk Panel Pengaturan yang tersisa:
 ikon gir di sidebar, Ctrl+, (koma), dan aksi
 "Pengaturan" di Quick Switcher.
+
+## 24. Catatan v0.12.2 (29 Nov 2026) — Klik di luar menutup laci notifikasi
+
+Permintaan Agung: menutup laci notifikasi jangan harus
+mengklik tombol tutup — klik di luar panel, di mana saja,
+otomatis menutupnya. Klik-luar pada wilayah UI (bar atas,
+area sambutan) sebenarnya sudah bekerja sejak mesin panel
+ada (handler klik dokumen di `ui/main.js`, dengan
+pengecualian sidebar yang menjalankan logika ganti
+layanannya sendiri). Lubangnya satu: klik pada **halaman
+layanan** itu sendiri. Layanan adalah webview native
+terpisah yang tetap terlihat di samping laci, jadi
+kliknya tidak pernah menjadi event DOM di UI.
+
+Mekanisme (rancangan: riset panel unduhan
+`riset-ui-panel-unduhan-2026-11-29.md` §5.4, paket poin
+10–11):
+
+- `bridge/bridge.js`: listener `pointerdown` fase capture
+  pada window halaman layanan mengirim pesan jembatan
+  baru `{v:1, t:"pagepointer"}` lewat saluran WebMessage
+  yang sama dengan pesan hello/notif (perilaku keduanya
+  tidak berubah). Dijatah di sisi halaman: maksimal satu
+  pesan per 500 ms. Halaman tidak pernah diberi tahu
+  status laci.
+- `handle_bridge_message` (`src-tauri/src/lib.rs`): tipe
+  `pagepointer` diterima dalam aturan validasi yang sama
+  (payload maks 8 KB, hanya tipe v1 yang dikenal).
+  Gerbangnya di Rust: hanya bila flag `inbox_open` di
+  AppState sedang `true`, Rust meneruskan event
+  `page-pointer` (tanpa payload) ke UI. Bila laci
+  tertutup, pesan dibuang di situ — nol emit, nol efek
+  samping.
+- `ui/main.js`: listener `page-pointer` menutup laci lewat
+  `closePanels()` — jalur yang persis sama dengan tombol X
+  dan Esc — sehingga geometri layanan dipulihkan oleh
+  `set_inbox_open(false)` seperti biasa. Tidak ada
+  perubahan teks atau tampilan; klik-luar wilayah UI tidak
+  diubah sama sekali.
+
+Cakupan yang disadari (dari riset, sudah diterima Agung):
+
+- Klik di dalam **iframe** halaman (pemutar sematan,
+  iklan, pratinjau pihak ketiga) terjadi di dokumen anak
+  dan tidak tertangkap listener frame utama — klik semacam
+  itu tidak menutup laci. Halaman yang jembatannya gagal
+  terpasang juga tidak tertangkap. Jaring pengamannya
+  tetap tombol X, Esc, dan klik wilayah UI.
+- Klik penutup **ikut mengklik halaman**: pesan jembatan
+  bersifat satu arah dan event-nya tidak ditelan, jadi
+  klik yang menutup laci sekaligus mendarat di halaman.
+  Di mode tunggal laci mendorong layanan; saat laci
+  menutup, layanan melebar kembali, sehingga antara
+  pointerdown dan pointerup halaman mengalami reflow dan
+  target klik bisa bergeser.
+- Memulai **seret / seleksi teks** di halaman juga
+  menutup laci lebih dulu (pointerdown adalah awal setiap
+  seretan); seleksinya sendiri berjalan normal sesudahnya.
+
+Laci unduhan pada Panel Unduhan (v0.13.0) akan mewarisi
+perilaku klik-luar ini sejak awal lewat jalur penutup
+yang sama (`closePanels`).

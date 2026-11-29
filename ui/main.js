@@ -2599,6 +2599,17 @@ window.__TAURI__.event.listen("notif-added", (e) => {
   renderInboxBadge(true);
 });
 
+// A pointerdown on a service page while the drawer is open
+// (v0.12.2): the bridge reports the press, Rust gates it on
+// the drawer flag (the page itself never learns the drawer
+// state) and forwards it here. Closing goes through
+// closePanels — the same path as the drawer's X button and
+// Escape — so the service rect the drawer pushed is
+// restored by set_inbox_open(false) exactly as usual.
+window.__TAURI__.event.listen("page-pointer", () => {
+  if (inboxOpen) closePanels();
+});
+
 invoke("notifications_list").then((list) => {
   inboxItems = Array.isArray(list) ? list : [];
   renderInboxBadge(false);
