@@ -261,9 +261,16 @@ struct AppState {
     /// sequences cannot interleave — two concurrent switches to
     /// the same service used to both pass the "not alive" check
     /// and both build a webview under one label, the second
-    /// build failing up into the UI. The command bodies are
-    /// fully synchronous (no .await), so the guard never crosses
-    /// a suspension point. Internal helpers (evict_*, layout,
+    /// build failing up into the UI. The command bodies contain
+    /// no .await, so the guard never crosses a suspension point.
+    /// All five commands are async (v0.16.4) even though their
+    /// bodies never await: a synchronous Tauri command runs on
+    /// the main thread, and webview creation proxies to the main
+    /// thread and blocks the caller until it completes — a sync
+    /// close_service/close_webview waiting on this lock on the
+    /// main thread would deadlock against a switch that holds
+    /// the lock while its webview build waits for that same main
+    /// thread. Internal helpers (evict_*, layout,
     /// create_service_webview, clear_*_state) must NEVER take
     /// this lock: they run under it.
     lifecycle: Mutex<()>,
@@ -2467,7 +2474,7 @@ fn run_installer(app: tauri::AppHandle, path: String) -> Result<(), String> {
 /// Destroy one service's webview and forget it (used when the user
 /// deletes the service from the sidebar).
 #[tauri::command]
-fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
+async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
     let label = label_for(&id);
@@ -2564,7 +2571,7 @@ fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
 /// a removed or re-URLed service must stop running without losing
 /// the login it may need again if the config is re-imported.
 #[tauri::command]
-fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
+async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
     let label = label_for(&id);
