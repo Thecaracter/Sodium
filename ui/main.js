@@ -1086,7 +1086,16 @@ function noteRecentUse(id) {
   recentUse = [id, ...recentUse.filter(x => x !== id)].slice(0, 12);
 }
 
+// Switch attempt counter: every switchTo call takes the next
+// number, and a failed attempt only surfaces the welcome
+// screen + error when its number is still the newest — a
+// slow failure from an earlier tap must not cover the service
+// the user has already moved on to (the visible half of the
+// lifecycle race the Rust mutex now prevents at the source).
+let switchSeq = 0;
+
 async function switchTo(s) {
+  const mySwitch = ++switchSeq;
   if (disabled.has(s.id)) return;
   if (linkPopupOpen) await closeLinkPopup();
   // Switching away would close the panels: a dirty edit draft
@@ -1131,9 +1140,11 @@ async function switchTo(s) {
     console.log("Sodium alive webviews:", alive);
     openedOk = true;
   } catch (err) {
-    el("welcome").style.display = "";
-    el("ramNote").textContent = "Gagal membuka " + s.name + ": " + err;
-    el("ramNote").classList.add("error");
+    if (mySwitch === switchSeq) {
+      el("welcome").style.display = "";
+      el("ramNote").textContent = "Gagal membuka " + s.name + ": " + err;
+      el("ramNote").classList.add("error");
+    }
   }
   // First-open permission ask (v0.8.8): a service that has never
   // been asked gets the one-time dialog now that it is open. This
@@ -2963,13 +2974,16 @@ el("dlMenuBtn").addEventListener("click", () => {
     hideDlMenu();
   }
 });
-// "Bersihkan yang selesai": the whole history goes (every
-// entry in it is finished by definition); running downloads
+// "Bersihkan yang selesai": only the completed entries go,
+// as the label promises — failed and cancelled rows stay,
+// they are the ones a user may still want to inspect.
+// Entries without a status read as "completed" everywhere
+// else in this drawer, so they go too. Running downloads
 // are not history and stay untouched.
 el("dlClearDone").addEventListener("click", () => {
   hideDlMenu();
   if (!downloads.length) return;
-  downloads = [];
+  downloads = downloads.filter(d => (d.status || "completed") !== "completed");
   saveDownloads();
   renderDownloads();
 });
@@ -4626,6 +4640,19 @@ function validateImport(snap) {
   }
   // The sanitised list is what applyImport will store.
   snap.data["sodium.services"] = JSON.stringify(list);
+  // sodium.maxAlive must be one of the values the settings
+  // select can hold ("0" is ∞). Anything else in the file is
+  // coerced to the current value, like the colour fields
+  // above: a hand-edited "abc" would otherwise become NaN on
+  // its way into set_max_alive (a usize parameter) and fail
+  // silently at the serde bridge — Rust would keep its old
+  // limit while the UI believes the imported one applies.
+  const MAX_ALIVE_VALUES = ["1", "2", "3", "5", "0"];
+  if (snap.data["sodium.maxAlive"] !== undefined
+      && !MAX_ALIVE_VALUES.includes(String(snap.data["sodium.maxAlive"]))) {
+    const curMax = localStorage.getItem("sodium.maxAlive");
+    snap.data["sodium.maxAlive"] = MAX_ALIVE_VALUES.includes(String(curMax)) ? String(curMax) : "1";
+  }
   return list;
 }
 
@@ -4713,8 +4740,11 @@ async function applyImport(snap) {
   el("showNamesToggle").checked = showNames;
   el("maxAlive").value = localStorage.getItem("sodium.maxAlive") || "1";
 
-  // Push the restored settings into Rust.
-  invoke("set_max_alive", { max: Number(localStorage.getItem("sodium.maxAlive") || "1") });
+  // Push the restored settings into Rust. The maxAlive value
+  // goes through parseInt with a hard fallback so a corrupt
+  // stored string can never reach set_max_alive as NaN.
+  const importedMax = parseInt(localStorage.getItem("sodium.maxAlive") || "1", 10);
+  invoke("set_max_alive", { max: Number.isNaN(importedMax) ? 1 : importedMax });
   resyncMute();
   for (const id of pinned) invoke("set_pinned", { id, pinned: true });
   for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
@@ -4854,7 +4884,8 @@ async function init() {
   const maxAliveSel = el("maxAlive");
   const savedMax = localStorage.getItem("sodium.maxAlive") || "1";
   maxAliveSel.value = savedMax;
-  invoke("set_max_alive", { max: Number(savedMax) });
+  const savedMaxParsed = parseInt(savedMax, 10);
+  invoke("set_max_alive", { max: Number.isNaN(savedMaxParsed) ? 1 : savedMaxParsed });
   maxAliveSel.addEventListener("change", () => {
     localStorage.setItem("sodium.maxAlive", maxAliveSel.value); scheduleConfigSave();
     invoke("set_max_alive", { max: Number(maxAliveSel.value) });
@@ -4926,10 +4957,29 @@ async function init() {
 
 async function applyConfigFromRust() {
   try {
-    const text = await Promise.race([
-      invoke("load_config"),
+    // load_config settles fast with null when config.json does
+    // not exist yet (first run: the local snapshot then seeds
+    // it via scheduleConfigSave) — but a null produced by the
+    // race timer while the invoke is STILL in flight means
+    // Rust is merely slow, and the on-disk config may be newer
+    // than the local snapshot: pushing the snapshot in that
+    // case (the old behaviour) could roll the user's settings
+    // back. A settled flag tells the two nulls apart; a slow
+    // load gets one longer chance, and if it still has not
+    // answered, this cycle applies nothing and saves nothing.
+    let loadSettled = false;
+    const loadP = invoke("load_config").then(v => { loadSettled = true; return v; });
+    let text = await Promise.race([
+      loadP,
       new Promise(r => setTimeout(() => r(null), 800)),
     ]);
+    if (!loadSettled) {
+      text = await Promise.race([
+        loadP,
+        new Promise(r => setTimeout(() => r(null), 2500)),
+      ]);
+      if (!loadSettled) return;
+    }
     if (!text) { scheduleConfigSave(); return; }
     const snap = JSON.parse(text);
     if (!snap || !snap.data || !(snap.rev > cfgRev)) return;

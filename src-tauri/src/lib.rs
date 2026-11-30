@@ -254,6 +254,29 @@ struct AppState {
     /// Whether the YouTube adblock is switched on (UI setting,
     /// pushed to Rust at startup and whenever the switch flips).
     adblock_enabled: Mutex<bool>,
+    /// Service lifecycle serialization (v0.16.3): held for the
+    /// whole body of the five lifecycle commands (switch_service,
+    /// start_service_hidden, split_set_companion, close_service,
+    /// close_webview) so their check-then-create / destroy
+    /// sequences cannot interleave — two concurrent switches to
+    /// the same service used to both pass the "not alive" check
+    /// and both build a webview under one label, the second
+    /// build failing up into the UI. The command bodies are
+    /// fully synchronous (no .await), so the guard never crosses
+    /// a suspension point. Internal helpers (evict_*, layout,
+    /// create_service_webview, clear_*_state) must NEVER take
+    /// this lock: they run under it.
+    lifecycle: Mutex<()>,
+    /// Profile generation per service id (v0.16.3): bumped by
+    /// create_service_webview BEFORE the profile folder is
+    /// (re)created. close_service's background profile-delete
+    /// retry captures the generation when the close runs and
+    /// abandons its loop when the generation has moved — the
+    /// service was created again under the same id (same
+    /// catalog slug, same folder) and the folder now belongs
+    /// to a live new incarnation whose session must not be
+    /// deleted under it.
+    profile_gen: Mutex<HashMap<String, u64>>,
 }
 
 /// The YouTube adblock script bundled with the app: the fallback
@@ -826,6 +849,15 @@ fn create_service_webview(
     url: &str,
 ) -> Result<(), String> {
     let label = label_for(id);
+    // Bump this id's profile generation BEFORE its folder is
+    // (re)created (v0.16.3): a profile-delete retry still
+    // running from an earlier close_service of the same id
+    // sees the generation move and abandons its loop instead
+    // of deleting this new incarnation's folder mid-flight.
+    {
+        let mut gen = state.profile_gen.lock().unwrap();
+        *gen.entry(id.to_string()).or_insert(0) += 1;
+    }
     let data_dir = app
         .path()
         .app_data_dir()
@@ -1595,15 +1627,6 @@ fn download_live_ids(state: State<'_, AppState>) -> Vec<String> {
     state.dl_ops.lock().unwrap().keys().cloned().collect()
 }
 
-/// Forget one tracked download without touching it
-/// (v0.14.0): the UI calls this when a paused / interrupted
-/// row is removed, so the stored handle and the eviction
-/// protection end with the row.
-#[tauri::command]
-fn download_forget(state: State<'_, AppState>, id: String) {
-    state.dl_ops.lock().unwrap().remove(&id);
-}
-
 /// Which of these paths still name an existing file
 /// (v0.14.0): the downloads drawer's lazy stale-row check,
 /// batched so one render costs one call.
@@ -1895,6 +1918,8 @@ async fn start_service_hidden(
     id: String,
     url: String,
 ) -> Result<(), String> {
+    // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     if !valid_id(&id) {
         return Err("invalid service id".into());
     }
@@ -1917,10 +1942,23 @@ async fn start_service_hidden(
         let _ = wv.set_zoom(z);
         park_webview(&wv);
     }
-    let mut mru = state.alive_mru.lock().unwrap();
-    if !mru.contains(&label) {
-        mru.push(label);
+    // Same MRU discipline as switch_service (v0.16.3): newest
+    // at the front. The old push() put a just-started service
+    // at the LRU tail, making the newest service the first
+    // eviction victim.
+    {
+        let mut mru = state.alive_mru.lock().unwrap();
+        mru.retain(|l| l != &label);
+        mru.insert(0, label.clone());
     }
+    // Hidden starts count toward the "Hidup bareng" limit too
+    // (v0.16.3): starting a whole group (or the pinned set at
+    // boot) used to leave every member alive until the next
+    // switch trimmed the set — a limit of 1 with a 6-service
+    // group meant 6 live webviews and their RAM in between.
+    // Pinned services, split panes and downloading services
+    // stay exempt inside evict_down_to, as with a switch.
+    evict_over_limit(&app, &state);
     // Keep the layout authoritative: if split view is on and this
     // service is one of the panes, it belongs in its pane, not in
     // the park.
@@ -2068,6 +2106,8 @@ async fn switch_service(
     id: String,
     url: String,
 ) -> Result<(), String> {
+    // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     if !valid_id(&id) {
         return Err("invalid service id".into());
     }
@@ -2428,6 +2468,8 @@ fn run_installer(app: tauri::AppHandle, path: String) -> Result<(), String> {
 /// deletes the service from the sidebar).
 #[tauri::command]
 fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
+    // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     let label = label_for(&id);
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
@@ -2453,6 +2495,18 @@ fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
         *comp = None;
     }
     drop(comp);
+    // The per-service settings die with the service (v0.16.3):
+    // a service re-added later under the same id starts from
+    // the same defaults as a brand-new one — no inherited
+    // notification/media policy, no inherited pin — instead of
+    // silently keeping this incarnation's entries, and the
+    // maps stop growing for the app's whole lifetime. (Zoom is
+    // re-pushed by the UI on every switchTo, so dropping it
+    // here cannot strand a re-added service at a wrong zoom.)
+    state.zoom.lock().unwrap().remove(&id);
+    state.notif_policy.lock().unwrap().remove(&id);
+    state.media_policy.lock().unwrap().remove(&id);
+    state.pinned.lock().unwrap().remove(&id);
     // Delete the profile folder too: it holds cookies and session
     // tokens that must not outlive the service. WebView2 can keep
     // the files locked briefly after the webview closes, so a
@@ -2461,9 +2515,40 @@ fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
         if let Ok(dir) = app.path().app_data_dir() {
             let profile = dir.join("profiles").join(&id);
             if profile.exists() && std::fs::remove_dir_all(&profile).is_err() {
+                // Capture this id's profile generation before
+                // spawning the retry (v0.16.3): if the service
+                // is created again while the retries are still
+                // running — same catalog slug, same id, same
+                // folder — create_service_webview bumps the
+                // generation, and the retry must abandon its
+                // loop rather than delete the NEW incarnation's
+                // live session folder. The webview-existence
+                // check is a second layer on top of the epoch.
+                let gen_at_close = state
+                    .profile_gen
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(0);
+                let app_retry = app.clone();
+                let id_retry = id.clone();
                 std::thread::spawn(move || {
                     for _ in 0..5 {
                         std::thread::sleep(std::time::Duration::from_secs(2));
+                        let retry_state = app_retry.state::<AppState>();
+                        let gen_now = retry_state
+                            .profile_gen
+                            .lock()
+                            .unwrap()
+                            .get(&id_retry)
+                            .copied()
+                            .unwrap_or(0);
+                        if gen_now != gen_at_close
+                            || app_retry.get_webview(&label).is_some()
+                        {
+                            break;
+                        }
                         if !profile.exists() || std::fs::remove_dir_all(&profile).is_ok() {
                             break;
                         }
@@ -2480,6 +2565,8 @@ fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) 
 /// the login it may need again if the config is re-imported.
 #[tauri::command]
 fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
+    // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     let label = label_for(&id);
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
@@ -2649,6 +2736,8 @@ async fn split_set_companion(
     id: Option<String>,
     url: Option<String>,
 ) -> Result<(), String> {
+    // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     let window = state
         .main_window
         .lock()
@@ -3651,6 +3740,8 @@ pub fn run() {
             zoom: Mutex::new(HashMap::new()),
             adblock_script: Mutex::new(BUNDLED_YT_ADBLOCK.to_string()),
             adblock_enabled: Mutex::new(true),
+            lifecycle: Mutex::new(()),
+            profile_gen: Mutex::new(HashMap::new()),
             ..Default::default()
         })
         .setup(|app| {
@@ -3766,7 +3857,6 @@ pub fn run() {
             download_pause,
             download_resume,
             download_live_ids,
-            download_forget,
             files_exist,
             load_config,
             save_config,
