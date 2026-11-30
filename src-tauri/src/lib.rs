@@ -2474,7 +2474,7 @@ fn run_installer(app: tauri::AppHandle, path: String) -> Result<(), String> {
 /// Destroy one service's webview and forget it (used when the user
 /// deletes the service from the sidebar).
 #[tauri::command]
-async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
+async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
     let label = label_for(&id);
@@ -2564,6 +2564,7 @@ async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: St
             }
         }
     }
+    Ok(())
 }
 
 /// Destroy one service's webview and forget it, but KEEP its
@@ -2571,7 +2572,7 @@ async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: St
 /// a removed or re-URLed service must stop running without losing
 /// the login it may need again if the config is re-imported.
 #[tauri::command]
-async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
+async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
     let label = label_for(&id);
@@ -2595,6 +2596,7 @@ async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: St
     if comp.as_deref() == Some(label.as_str()) {
         *comp = None;
     }
+    Ok(())
 }
 
 #[tauri::command]
