@@ -111,6 +111,11 @@ struct AppState {
     /// several writes, only the newest one touches the disk.
     /// Same pattern as the split gate's gate_gen.
     notif_save_gen: std::sync::atomic::AtomicU64,
+    /// Whether the single notification-persist debounce worker
+    /// is currently running (see schedule_persist_notifications):
+    /// a burst of notifications arms one worker thread, not one
+    /// thread per entry. Same pattern as gate_check_worker.
+    notif_save_worker: std::sync::atomic::AtomicBool,
     /// Bridge liveness per service id (v0.10.1): how many RAW
     /// WebMessageReceived callbacks the service's webview has
     /// produced, and when the last one arrived. The counter is
@@ -181,6 +186,11 @@ struct AppState {
     /// of move/resize events schedules several checks, only the
     /// newest one actually recomputes.
     gate_gen: std::sync::atomic::AtomicU64,
+    /// Whether the single gate-recheck debounce worker is
+    /// currently running (see schedule_gate_check): a burst of
+    /// move/resize events arms one worker thread, not one thread
+    /// per event. Same pattern as notif_save_worker.
+    gate_check_worker: std::sync::atomic::AtomicBool,
     /// True while service webviews are hidden because a UI panel
     /// is open (see set_services_visible). The layout pass reads
     /// it so a resize or split change mid-panel cannot flash the
@@ -632,20 +642,39 @@ fn refresh_split_gate(app: &tauri::AppHandle) {
 
 /// Debounced gate recheck (~150ms): dragging the window between
 /// monitors fires move events continuously, so each event only
-/// schedules a check and a generation counter lets just the
-/// newest scheduled check recompute.
+/// bumps the generation and arms a single worker thread; the
+/// worker recomputes once the generation has stayed quiet for
+/// a full debounce window. One worker per burst, never one
+/// thread per event (one-worker pattern adopted from PR #2).
 fn schedule_gate_check(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let gen = state
+    state
         .gate_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        + 1;
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if state
+        .gate_check_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
     let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
         let state = handle.state::<AppState>();
-        if state.gate_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
-            refresh_split_gate(&handle);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let gen = state.gate_gen.load(std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if state.gate_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                // Release the worker slot BEFORE recomputing, so
+                // the flag can never wedge shut if the refresh
+                // panics; a later event simply arms a fresh
+                // worker.
+                state
+                    .gate_check_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                refresh_split_gate(&handle);
+                return;
+            }
         }
     });
 }
@@ -1864,21 +1893,47 @@ fn persist_notifications(app: &tauri::AppHandle) {
 
 /// Debounced persist (v0.11.0): notifications can arrive in
 /// bursts (a chatty group chat), so each new entry only bumps
-/// the generation; the newest scheduled writer, ~400 ms
-/// later, snapshots whatever the store holds by then. Same
-/// generation-counter pattern as schedule_gate_check.
+/// the generation and arms a single worker thread; the worker
+/// snapshots whatever the store holds once the generation has
+/// stayed quiet for a full debounce window (~400 ms). One
+/// worker per burst, never one thread per entry (one-worker
+/// pattern adopted from PR #2; same shape as
+/// schedule_gate_check).
 fn schedule_persist_notifications(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let gen = state
+    state
         .notif_save_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        + 1;
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if state
+        .notif_save_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
     let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
         let state = handle.state::<AppState>();
-        if state.notif_save_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
-            persist_notifications(&handle);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let gen = state
+                .notif_save_gen
+                .load(std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if state
+                .notif_save_gen
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == gen
+            {
+                // Release the worker slot BEFORE writing, so
+                // the flag can never wedge shut if the write
+                // panics; a later entry simply arms a fresh
+                // worker.
+                state
+                    .notif_save_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                persist_notifications(&handle);
+                return;
+            }
         }
     });
 }
@@ -3751,6 +3806,8 @@ pub fn run() {
             adblock_enabled: Mutex::new(true),
             lifecycle: Mutex::new(()),
             profile_gen: Mutex::new(HashMap::new()),
+            gate_check_worker: std::sync::atomic::AtomicBool::new(false),
+            notif_save_worker: std::sync::atomic::AtomicBool::new(false),
             ..Default::default()
         })
         .setup(|app| {
@@ -3980,7 +4037,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_unread;
+    use super::{parse_unread, valid_id, valid_url};
 
     #[test]
     fn unread_from_titles() {
@@ -3989,5 +4046,30 @@ mod tests {
         assert_eq!(parse_unread("Kotak Masuk (3) - a@b.com"), 3);
         assert_eq!(parse_unread("(2024) Rekap"), 0);
         assert_eq!(parse_unread("WhatsApp"), 0);
+    }
+
+    #[test]
+    fn id_guard_rejects_paths_and_junk() {
+        assert!(valid_id("wa"));
+        assert!(valid_id("wa-1"));
+        assert!(valid_id("custom-1a2b"));
+        assert!(valid_id(&"x".repeat(64)));
+        assert!(!valid_id(""));
+        assert!(!valid_id("../etc"));
+        assert!(!valid_id("wa/1"));
+        assert!(!valid_id("wa\\1"));
+        assert!(!valid_id("WA"));
+        assert!(!valid_id(&"x".repeat(65)));
+    }
+
+    #[test]
+    fn url_guard_only_allows_web_schemes() {
+        assert!(valid_url("https://web.whatsapp.com/"));
+        assert!(valid_url("http://localhost:8080/"));
+        assert!(valid_url("HTTPS://example.com"));
+        assert!(!valid_url("file:///C:/Windows/calc.exe"));
+        assert!(!valid_url("javascript:alert(1)"));
+        assert!(!valid_url("ftp://example.com"));
+        assert!(!valid_url(""));
     }
 }
