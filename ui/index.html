@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Sodium</title>
+<title>Sodium Beta</title>
 <link rel="stylesheet" href="style.css"/>
 </head>
 <body>
@@ -18,7 +18,7 @@
       <button id="reloadBtn" class="toolBtn" title="Muat ulang layanan aktif" aria-label="Muat ulang layanan aktif"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 3v4h-4"/></svg></button>
       <button id="notifBtn" class="toolBtn" title="Notifikasi" aria-label="Pengaturan notifikasi layanan aktif" aria-haspopup="menu" hidden></button>
       <button id="splitBtn" class="toolBtn" title="Tampilan split" aria-label="Aktifkan atau matikan tampilan split" aria-pressed="false" hidden><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></svg></button>
-      <div id="activeName">Sodium</div>
+      <div id="activeName">Sodium Beta</div>
     </div>
     <div id="toast" role="status" aria-live="polite" hidden></div>
     <div class="topTools">
@@ -31,7 +31,8 @@
       <button id="muteBtn" class="toolBtn" title="Mode Senyap" aria-label="Mode Senyap" aria-haspopup="menu"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>
       <button id="inboxBtn" class="toolBtn" title="Notifikasi semua layanan" aria-label="Buka panel notifikasi semua layanan"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg><span id="inboxBadge" class="inboxBadge" hidden></span></button>
       <button id="dlBtn" class="toolBtn" title="Unduhan" aria-label="Buka panel unduhan"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M4.5 20h15"/></svg><svg id="dlRing" class="dlRing" viewBox="0 0 36 36" width="30" height="30" hidden aria-hidden="true"><circle class="dlRingTrack" cx="18" cy="18" r="16"/><circle id="dlRingFill" class="dlRingFill" cx="18" cy="18" r="16"/></svg><span id="dlCount" class="inboxBadge" hidden></span></button>
-      <button id="updateBtn" class="toolBtn wide" title="Periksa update Sodium">Cek update<span id="updateDot" class="updateDot" hidden></span></button>
+      <button id="aiBtn" class="toolBtn wide" title="Panel AI (Beta) — chat Gemini native di samping layanan"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 13.6 10 20 12l-6.4 2L12 20.5 10.4 14 4 12l6.4-2z"/></svg><span>AI</span><span class="betaPill">BETA</span></button>
+      <button id="updateBtn" class="toolBtn wide" title="Periksa update Sodium Beta">Cek update<span id="updateDot" class="updateDot" hidden></span></button>
       <span id="appVersion" class="appVersion"></span>
     </div>
   </header>
@@ -64,9 +65,66 @@
     </div>
   </div>
 
+  <aside id="aiPanel" hidden>
+    <div class="aiPanelHead">
+      <span class="aiPanelTitle">Gemini</span>
+      <span class="betaPill">BETA</span>
+      <div class="aiHeadBtns">
+        <button id="aiCtxBtn" class="aiIconBtn" title="Lampirkan konteks layar (teks layanan aktif) ke pesan berikutnya" aria-label="Lampirkan konteks layar"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M14.5 3v4.5H19"/><path d="M9.5 12.5h6M9.5 16.5h6"/></svg></button>
+        <button id="aiNewBtn" class="aiIconBtn" title="Chat baru" aria-label="Chat baru"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+        <button id="aiSettingsBtn" class="aiIconBtn" title="Pengaturan Gemini (kunci API & model)" aria-label="Pengaturan Gemini"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M19 7h1M4 12h3M13 12h7M4 17h11M19 17h1"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="12" r="2.2"/><circle cx="17.5" cy="17" r="2.2"/></svg></button>
+        <button id="aiCloseBtn" class="aiIconBtn" title="Tutup panel AI" aria-label="Tutup panel AI"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
+      </div>
+    </div>
+    <div id="aiSettings" hidden>
+      <label>Kunci API Gemini
+        <input id="aiKeyInput" type="password" placeholder="Tempel kunci API dari AI Studio" autocomplete="off" spellcheck="false"/>
+      </label>
+      <div class="aiSettingsRow">
+        <label>Model
+          <select id="aiModelSel" aria-label="Model Gemini">
+            <optgroup label="Gratis (Free Tier)">
+              <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+              <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+              <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+            </optgroup>
+            <optgroup label="Berbayar — butuh billing aktif">
+              <option value="gemini-4-carbon">gemini-4-carbon</option>
+              <option value="gemini-4-argon">gemini-4-argon</option>
+              <option value="gemini-4-neon">gemini-4-neon</option>
+              <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
+            </optgroup>
+          </select>
+        </label>
+        <button id="aiKeySave" class="btnPrimary">Simpan</button>
+      </div>
+      <p class="muted aiSettingsNote">Belum punya kunci? <a href="#" id="aiKeyLink">Buat kunci di Google AI Studio</a> (gratis). Kunci hanya tersimpan lokal di perangkat ini dan hanya dikirim ke Google saat kamu mengobrol. Model grup Gratis bisa dipakai dengan kunci Free Tier. Model grup Berbayar butuh billing aktif di proyek AI Studio dan pemakaiannya kena tagihan sesuai tarif Google.</p>
+    </div>
+    <div id="aiSetup" hidden>
+      <p><strong>Panel Gemini butuh kunci API (gratis).</strong></p>
+      <ol>
+        <li>Buka Google AI Studio dan masuk dengan akun Google.</li>
+        <li>Klik "Create API key", lalu salin kuncinya.</li>
+        <li>Tempel di Pengaturan panel ini (ikon geser di kanan atas panel), lalu Simpan.</li>
+      </ol>
+      <button id="aiSetupLink" class="btnGhost">Buka Google AI Studio</button>
+    </div>
+    <div id="aiMsgs" aria-live="polite"></div>
+    <div id="aiChip" hidden>
+      <span id="aiChipText"></span>
+      <button id="aiChipX" title="Lepas konteks" aria-label="Lepas konteks"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
+    </div>
+    <div class="aiInputRow">
+      <textarea id="aiInput" rows="2" placeholder="Tulis pesan untuk Gemini... (Enter kirim, Shift+Enter baris baru)" aria-label="Pesan untuk Gemini"></textarea>
+      <button id="aiSendBtn" class="btnPrimary">Kirim</button>
+    </div>
+  </aside>
+
   <main id="welcome">
     <div class="naTile">Na</div>
-    <h1>Sodium</h1>
+    <h1>Sodium Beta</h1>
     <p class="tagline">Semua layanan chat dan sosial Anda dalam satu jendela yang ringan.</p>
     <div class="featureCards">
       <div class="fCard">
@@ -264,7 +322,7 @@
                 </label>
                 <label class="mgSetItem"><span>Buka dengan Windows Hello</span><input type="checkbox" id="lockHelloToggle"/></label>
                 <p class="setHelp" id="lockHelloNote" hidden></p>
-                <p class="setHelp">Lupa PIN? Bila Windows Hello aktif, buka kunci dengan Hello lalu atur PIN baru di sini. Bila tidak, satu-satunya jalan adalah mengatur ulang dari luar aplikasi: tutup Sodium, buka berkas <b>config.json</b> di folder data aplikasi (<b>%APPDATA%\id.sodium.desktop</b>), hapus kunci <b>sodium.lock</b>, lalu buka Sodium lagi — kunci menjadi nonaktif dan sesi login semua layanan tetap utuh, karena sesi tersimpan di folder profil masing-masing, bukan di berkas itu.</p>
+                <p class="setHelp">Lupa PIN? Bila Windows Hello aktif, buka kunci dengan Hello lalu atur PIN baru di sini. Bila tidak, satu-satunya jalan adalah mengatur ulang dari luar aplikasi: tutup Sodium, buka berkas <b>config.json</b> di folder data aplikasi (<b>%APPDATA%\id.sodium.beta</b>), hapus kunci <b>sodium.lock</b>, lalu buka Sodium lagi — kunci menjadi nonaktif dan sesi login semua layanan tetap utuh, karena sesi tersimpan di folder profil masing-masing, bukan di berkas itu.</p>
               </div>
               <div id="lockPinForm" hidden>
                 <div class="setRow lockPinRow">
@@ -314,10 +372,10 @@
         <section id="secData" class="setSection" data-section="data" role="tabpanel" aria-labelledby="setTab-data" hidden>
           <h3>Data &amp; Tentang</h3>
           <div class="setScroll">
-            <div class="dataRow"><span>Versi</span><strong id="settingsVersion">Sodium</strong></div>
+            <div class="dataRow"><span>Versi</span><strong id="settingsVersion">Sodium Beta</strong></div>
             <div class="setGroup">
               <div class="setLabel">Pembaruan</div>
-              <p class="setHelp">Periksa apakah ada versi Sodium yang lebih baru. Tombol "Cek update" di bar atas melakukan hal yang sama.</p>
+              <p class="setHelp">Periksa apakah ada versi Sodium Beta yang lebih baru. Tombol "Cek update" di bar atas melakukan hal yang sama.</p>
               <div class="setBtnRow">
                 <button id="settingsUpdateBtn" class="btnGhost">Cek pembaruan</button>
               </div>
@@ -545,7 +603,7 @@
   <div id="lockScreen" hidden>
     <div class="lockCard">
       <div class="naTile">Na</div>
-      <h1>Sodium terkunci</h1>
+      <h1>Sodium Beta terkunci</h1>
       <input id="lockPin" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="PIN" aria-label="PIN"/>
       <p class="lockMsg" id="lockMsg" hidden></p>
       <button id="lockUnlockBtn" class="btnPrimary">Buka</button>

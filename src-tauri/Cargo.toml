@@ -1,7 +1,7 @@
 [package]
 name = "sodium"
-version = "0.16.5"
-description = "Sodium - lightweight social aggregator inspired by Ferdium"
+version = "0.17.0"
+description = "Sodium Beta - lightweight social aggregator inspired by Ferdium (experimental AI panel build)"
 authors = ["Agung Indra Oktoverianto"]
 edition = "2021"
 

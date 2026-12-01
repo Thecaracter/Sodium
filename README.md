@@ -1,10 +1,15 @@
-# Sodium (Na)
+# Sodium Beta (Na)
 
 **Semua aplikasi chat dan layanan web kamu, dalam satu jendela yang ringan.**
 
+> **Ini Sodium Beta — rumah permanen semua fitur AI Sodium.** Sodium Beta adalah Sodium stabil (basis v0.16.5) ditambah satu fitur yang tidak akan pernah masuk versi stabil: **panel AI native Gemini** — panel chat yang digambar langsung oleh UI Sodium di sisi kanan jendela (bukan halaman web yang ditempel), dengan otak **Gemini lewat API**. Panel ini perlu **kunci API Google AI Studio (gratis)** yang dimasukkan sekali di pengaturan panel. Lewat tombol konteks layar, teks layanan yang sedang dibuka bisa dilampirkan ke pesan berikutnya sebagai konteks. Alur kodenya satu arah: Beta menyerap basis Sodium terbaru, tidak ada fitur AI yang mengalir balik ke repo utama — versi stabil tanpa panel AI ada di repo **[aindranto/Sodium](https://github.com/aindranto/Sodium)**.
+>
+> Sodium Beta **terpasang berdampingan** dengan Sodium stabil: nama, identifier (`id.sodium.beta`), folder data, dan kanal update-nya terpisah, jadi memasang beta ini tidak menimpa instalasi stabil Anda.
+
+
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
-### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
+### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium-Beta/releases/latest)
 
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows).
 
@@ -71,7 +76,7 @@ Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.0
 
 ## Cara pasang
 
-1. Unduh `Sodium_..._x64-setup.exe` dari [halaman Releases](https://github.com/aindranto/Sodium/releases/latest).
+1. Unduh `Sodium_..._x64-setup.exe` dari [halaman Releases](https://github.com/aindranto/Sodium-Beta/releases/latest).
 2. Jalankan installernya. Karena Sodium belum ditandatangani secara digital, Windows SmartScreen mungkin muncul — klik **More info → Run anyway**.
 3. Pilih layanan pertamamu dari katalog. Selesai — layanan berikutnya tinggal tambah lewat tombol "+".
 

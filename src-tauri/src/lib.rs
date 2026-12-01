@@ -39,6 +39,14 @@ const MIN_PANE_W: f64 = 400.0;
 /// Tutup buttons) is never covered by the native webview.
 const COMPANION_STRIP_H: f64 = 32.0;
 
+/// Width of the native AI panel (Sodium Beta): mirrors the CSS
+/// `width: min(380px, calc(100vw - 76px))` on #aiPanel, computed
+/// from the window's logical inner width (see ai_panel_width).
+/// While the panel is open the layout pass shrinks the active
+/// service by exactly this much, so the HTML panel and the
+/// native service never overlap.
+const AI_PANEL_W: f64 = 380.0;
+
 #[derive(Default)]
 struct AppState {
     /// Labels of alive service webviews, most-recently-used first.
@@ -210,6 +218,17 @@ struct AppState {
     /// a drawer — a UI reload resets it. One flag for both
     /// drawers: the panel machinery never shows two at once.
     drawer_open: Mutex<bool>,
+    /// Whether the native AI panel is open (Sodium Beta only).
+    /// The panel itself is pure UI — no webview is ever created
+    /// for it. This flag is all the layout pass needs and it
+    /// behaves exactly like drawer_open: in single mode the
+    /// layout shrinks the active service by the panel's width
+    /// (the panel pushes it); in split mode the layout parks
+    /// the companion instead, so the panel overlays the right
+    /// pane without touching the pane geometry. Set only
+    /// through ai_set_open; the UI calls it on every panel
+    /// open / close path.
+    ai_open: Mutex<bool>,
     /// True while a divider drag session is polling the cursor.
     split_dragging: std::sync::atomic::AtomicBool,
     /// Folder the Save As dialog starts in: the user's Downloads folder
@@ -501,6 +520,18 @@ fn drawer_width(window: &tauri::Window) -> f64 {
         .max(0.0)
 }
 
+/// Width of the native AI panel (Sodium Beta): mirrors the CSS
+/// `width: min(380px, calc(100vw - 76px))` on #aiPanel, computed
+/// from the window's logical inner width (the UI webview spans
+/// the whole window, so its 100vw is the inner width). The
+/// layout pass shrinks the active service by exactly this much
+/// while the panel is open.
+fn ai_panel_width(window: &tauri::Window) -> f64 {
+    AI_PANEL_W
+        .min(logical_inner_size(window).width - SIDEBAR_W)
+        .max(0.0)
+}
+
 /// The one layout pass for service webviews: who sits where.
 /// Single mode: the active service fills the content area. Split
 /// mode (on + gate passing): the active service is the main
@@ -515,7 +546,16 @@ fn drawer_width(window: &tauri::Window) -> f64 {
 /// the single-mode active service shrinks by the drawer's
 /// width (the drawer pushes it), and in split mode the
 /// companion is parked like a re-pick, so the drawer overlays
-/// the right pane with the pane geometry untouched.
+/// the right pane with the pane geometry untouched. The AI
+/// panel (Sodium Beta, ai_open) follows the same rule: it
+/// pushes the single-mode service by its own width, and in
+/// split mode the companion is parked while the panel overlays
+/// the right pane; the main pane's geometry is never touched,
+/// so opening or closing the panel cannot break split layout.
+/// When a drawer and the panel are open at once the drawer
+/// covers the panel, so the drawer's width wins for the
+/// shrink; closing the drawer re-runs this pass and the
+/// panel's width takes over again.
 /// Everything else is parked off-screen at full content size. While a UI panel or the link
 /// popup owns the screen (services_hidden / link_open) nothing
 /// is shown, but positions are still updated so the restore is
@@ -527,6 +567,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let picking = *state.companion_picking.lock().unwrap();
     let drawer = *state.drawer_open.lock().unwrap();
+    let ai = *state.ai_open.lock().unwrap();
     let blocked = *state.services_hidden.lock().unwrap() || *state.link_open.lock().unwrap();
     let avail = csize.width - DIVIDER_W;
     let main_w = avail * clamp_split_ratio(*state.split_ratio.lock().unwrap(), csize.width);
@@ -539,13 +580,23 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             if split {
                 let _ = wv.set_position(cpos);
                 let _ = wv.set_size(LogicalSize::new(main_w, csize.height));
-            } else if drawer {
+            } else if drawer || ai {
                 // A right-side drawer pushes the service
                 // (v0.11.1): the freed strip on the right is
-                // exactly the drawer's CSS width.
+                // exactly the drawer's CSS width. The AI panel
+                // (Sodium Beta) pushes it the same way by its
+                // own width; while a drawer is open it covers
+                // the panel, so the drawer's width wins and
+                // closing the drawer re-runs this pass with
+                // the panel's width.
+                let shrink = if drawer {
+                    drawer_width(window)
+                } else {
+                    ai_panel_width(window)
+                };
                 let _ = wv.set_position(cpos);
                 let _ = wv.set_size(LogicalSize::new(
-                    (csize.width - drawer_width(window)).max(0.0),
+                    (csize.width - shrink).max(0.0),
                     csize.height,
                 ));
             } else {
@@ -557,7 +608,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             } else {
                 let _ = wv.show();
             }
-        } else if split && !picking && !drawer && Some(label) == companion.as_deref() {
+        } else if split && !picking && !drawer && !ai && Some(label) == companion.as_deref() {
             // Below the UI's companion header strip (v0.9.1):
             // the strip owns the top COMPANION_STRIP_H px of
             // the right pane, so the webview starts lower and
@@ -2083,7 +2134,7 @@ fn make_tray_menu(
     lock_configured: bool,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem};
-    let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(app, "tray-open", "Buka Sodium Beta", true, None::<&str>)?;
     let mute_item = CheckMenuItem::with_id(
         app,
         "tray-mute",
@@ -2099,7 +2150,7 @@ fn make_tray_menu(
     let lock_item = MenuItem::with_id(
         app,
         "tray-lock",
-        "Kunci Sodium",
+        "Kunci Sodium Beta",
         lock_configured,
         None::<&str>,
     )?;
@@ -2117,7 +2168,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let menu = make_tray_menu(app, false, false)?;
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Sodium")
+        .tooltip("Sodium Beta")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -2359,6 +2410,133 @@ fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
+}
+
+// ---------------------------------------------------------------------
+// AI panel (Sodium Beta only): a NATIVE Gemini chat drawn by the UI
+// itself in a right-hand column — there is no AI webview. Rust only
+// reserves the layout space (ai_set_open, which the layout pass
+// treats exactly like a drawer) and provides the "screen context"
+// extraction: the active service's visible text, which the UI
+// attaches to the next Gemini API request, because the Gemini API
+// cannot see inside a service webview. The extraction runs on the
+// active service's EXISTING webview handle — it creates nothing,
+// and it never touches the lifecycle machinery (no switch, no
+// eviction, no parking), so the v0.16.3/v0.16.4 lifecycle
+// discipline is unaffected.
+// ---------------------------------------------------------------------
+
+/// Run a script in a webview via WebView2's ExecuteScript and wait
+/// for its result (the JSON-encoded return value). Tauri's own
+/// `eval` is fire-and-forget, so this goes through webview2-com:
+/// `with_webview` runs the call on the main thread, the completion
+/// handler sends the result over a channel, and the caller waits
+/// for it on a blocking thread — never on the main thread, so the
+/// UI cannot deadlock waiting for its own message pump.
+#[cfg(target_os = "windows")]
+async fn run_script_with_result(
+    wv: tauri::Webview,
+    script: String,
+) -> Result<String, String> {
+    use std::sync::mpsc;
+    use webview2_com::ExecuteScriptCompletedHandler;
+    use windows::core::PCWSTR;
+
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    let queued = wv.with_webview(move |platform| {
+        let tx_handler = tx.clone();
+        let outcome = (move || -> Result<(), String> {
+            let core = unsafe { platform.controller().CoreWebView2() }
+                .map_err(|e| e.to_string())?;
+            let wide: Vec<u16> = script.encode_utf16().chain(std::iter::once(0)).collect();
+            let handler = ExecuteScriptCompletedHandler::create(Box::new(
+                move |error: windows::core::Result<()>, result: String| {
+                    let msg = error.map(|_| result).map_err(|e| e.to_string());
+                    let _ = tx_handler.send(msg);
+                    Ok(())
+                },
+            ));
+            unsafe { core.ExecuteScript(PCWSTR(wide.as_ptr()), &handler) }
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = tx.send(Err(e));
+        }
+    });
+    if let Err(e) = queued {
+        return Err(e.to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| "script timed out".to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Non-Windows fallback: Sodium ships for Windows only, this just
+/// keeps the crate compiling elsewhere.
+#[cfg(not(target_os = "windows"))]
+async fn run_script_with_result(
+    _wv: tauri::Webview,
+    _script: String,
+) -> Result<String, String> {
+    Err("AI panel context bridge is Windows-only".into())
+}
+
+/// Record whether the native AI panel is open and relayout: the
+/// layout pass shrinks the active service by the panel's width
+/// while it is open (single mode) or parks the split companion
+/// (split mode), and restores the exact previous geometry when
+/// it closes. The panel itself is pure UI — no webview is
+/// created. Same shape as set_drawer_open.
+#[tauri::command]
+fn ai_set_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
+    *state.ai_open.lock().unwrap() = open;
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        layout_services(&app, &state, &window);
+    }
+}
+
+/// Extract the active service's visible text for the AI panel:
+/// page title + URL + innerText, assembled into the context block
+/// the UI attaches to the next Gemini request. Read-only: it runs
+/// a script on the already-existing active webview and changes
+/// no layout, lifecycle or eviction state.
+#[tauri::command]
+async fn ai_extract_context(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let active = state.active.lock().unwrap().clone();
+    let Some(label) = active else {
+        return Err("Tidak ada layanan aktif".into());
+    };
+    let Some(wv) = app.get_webview(&label) else {
+        return Err("Tidak ada layanan aktif".into());
+    };
+    let script = "(function(){var t=(document.body&&document.body.innerText)||\"\";return JSON.stringify({title:document.title||\"\",url:location.href,text:t.slice(0,20000)})})()";
+    let raw = run_script_with_result(wv, script.to_string()).await?;
+    // ExecuteScript returns the script's value JSON-encoded: here a
+    // JSON string whose content is itself JSON, so unwrap twice.
+    let inner: String = serde_json::from_str(&raw).unwrap_or(raw);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&inner).map_err(|e| e.to_string())?;
+    let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let url = parsed.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let text = parsed.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let name = if title.is_empty() {
+        id_from_label(&label).to_string()
+    } else {
+        title.to_string()
+    };
+    let mut out = format!("[Konteks layar Sodium — layanan: {name}, alamat: {url}]\n{text}");
+    // Keep the attached context a sane size for a chat prompt.
+    if out.chars().count() > 12000 {
+        out = out.chars().take(12000).collect();
+    }
+    Ok(out)
 }
 
 /// Open the link popup over the active service, or navigate it if it is
@@ -3562,7 +3740,7 @@ fn hello_verify_blocking(hwnd: windows::Win32::Foundation::HWND) -> bool {
     (|| -> windows::core::Result<bool> {
         let interop: IUserConsentVerifierInterop =
             windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-        let message = windows::core::HSTRING::from("Buka kunci Sodium");
+        let message = windows::core::HSTRING::from("Buka kunci Sodium Beta");
         let op: IAsyncOperation<UserConsentVerificationResult> =
             unsafe { interop.RequestVerificationForWindowAsync(hwnd, &message) }?;
         Ok(op.join()? == UserConsentVerificationResult::Verified)
@@ -3816,7 +3994,7 @@ pub fn run() {
             // supports `add_child`; a config-created window is a
             // WebviewWindow, which cannot host service webviews.
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium")
+                .title("Sodium Beta")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0);
             if let Some(saved) = load_window_state(app.handle()) {
@@ -3895,6 +4073,8 @@ pub fn run() {
             start_service_hidden,
             set_services_visible,
             set_drawer_open,
+            ai_set_open,
+            ai_extract_context,
             close_service,
             close_webview,
             set_pinned,
