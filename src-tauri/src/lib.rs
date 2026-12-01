@@ -5,6 +5,8 @@ use tauri::webview::{
 };
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 
+mod agent;
+
 /// Width of the sidebar rendered by Sodium's own UI (ui/index.html).
 const SIDEBAR_W: f64 = 76.0;
 
@@ -181,6 +183,8 @@ struct AppState {
     /// of move/resize events schedules several checks, only the
     /// newest one actually recomputes.
     gate_gen: std::sync::atomic::AtomicU64,
+    /// Sodium AI Agent (v0.17.0): Telegram bot + panel chat state.
+    agent: Mutex<agent::AgentState>,
     /// True while service webviews are hidden because a UI panel
     /// is open (see set_services_visible). The layout pass reads
     /// it so a resize or split change mid-panel cannot flash the
@@ -362,7 +366,7 @@ fn is_youtube_host(host: &str) -> bool {
     host == "youtube.com" || host.ends_with(".youtube.com")
 }
 
-fn label_for(id: &str) -> String {
+pub(crate) fn label_for(id: &str) -> String {
     format!("service-{id}")
 }
 
@@ -1693,7 +1697,7 @@ fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification)
 /// every field is type-checked and clamped. Anything else
 /// is dropped silently.
 fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
-    if text.len() > 8192 {
+    if text.len() > 65536 {
         return;
     }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -1702,8 +1706,15 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     if v.get("v").and_then(|x| x.as_u64()) != Some(1) {
         return;
     }
+    let msg_type = v.get("t").and_then(|x| x.as_str());
+    if msg_type != Some("agent_res") && text.len() > 8192 {
+        return;
+    }
     let state = app.state::<AppState>();
-    match v.get("t").and_then(|x| x.as_str()) {
+    match msg_type {
+        Some("agent_res") => {
+            agent::handle_eval_result(&state, &v);
+        }
         Some("notif") => {
             // Recorded for the notification panel (v0.11.0),
             // capped so a notification-happy page cannot grow
@@ -1926,6 +1937,58 @@ async fn start_service_hidden(
     // the park.
     layout_services(&app, &state, &window);
     Ok(())
+}
+
+/// Pastikan webview layanan tersedia untuk Agent (dipanggil dari thread latar).
+/// Jika belum hidup, buat di thread utama dalam posisi terparkir off-screen.
+pub(crate) fn ensure_service_webview(
+    app: &tauri::AppHandle,
+    id: &str,
+    url: &str,
+) -> Result<tauri::Webview, String> {
+    let label = label_for(id);
+    if let Some(wv) = app.get_webview(&label) {
+        return Ok(wv);
+    }
+    if !valid_id(id) || !valid_url(url) {
+        return Err("Layanan tidak valid".to_string());
+    }
+    let app_clone = app.clone();
+    let id_s = id.to_string();
+    let url_s = url.to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    app.run_on_main_thread(move || {
+        let res = (|| {
+            let state = app_clone.state::<AppState>();
+            let window = state
+                .main_window
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "main window missing".to_string())?;
+            create_service_webview(&app_clone, &state, &window, &id_s, &url_s)?;
+            if let Some(wv) = app_clone.get_webview(&label_for(&id_s)) {
+                let z = state.zoom.lock().unwrap().get(&id_s).copied().unwrap_or(1.0);
+                let _ = wv.set_zoom(z);
+                park_webview(&wv);
+            }
+            let mut mru = state.alive_mru.lock().unwrap();
+            let lbl = label_for(&id_s);
+            if !mru.contains(&lbl) {
+                mru.push(lbl);
+            }
+            layout_services(&app_clone, &state, &window);
+            Ok(())
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| e.to_string())?;
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| "Timeout membuat webview layanan".to_string())??;
+    // Beri jeda singkat agar halaman awal mulai termuat
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    app.get_webview(&label)
+        .ok_or_else(|| "Webview layanan gagal dibuka".to_string())
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -3611,6 +3674,104 @@ fn import_config() -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
+#[tauri::command]
+fn print_active_service(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let active = state.active.lock().unwrap().clone();
+    let Some(label) = active else {
+        return Err("Belum ada layanan yang aktif.".to_string());
+    };
+    let Some(wv) = app.get_webview(&label) else {
+        return Err("Webview layanan belum terbuka.".to_string());
+    };
+    wv.eval("window.print();").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn print_link_popup(app: tauri::AppHandle) -> Result<(), String> {
+    let Some(wv) = app.get_webview(POPUP_LABEL) else {
+        return Err("Popup tautan belum terbuka.".to_string());
+    };
+    wv.eval("window.print();").map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn copy_file_to_clipboard(path: String) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
+
+    if !std::path::Path::new(&path).is_file() {
+        return Err("Berkas tidak ditemukan.".to_string());
+    }
+
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0); // null-terminate path
+    wide.push(0); // double-null-terminate file list
+
+    let header_size = std::mem::size_of::<DropFiles>();
+    let total_bytes = header_size + wide.len() * 2;
+
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)
+            .map_err(|e| format!("GlobalAlloc gagal: {e}"))?;
+        let ptr = GlobalLock(hglobal) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hglobal));
+            return Err("GlobalLock gagal".to_string());
+        }
+
+        let df = DropFiles {
+            p_files: header_size as u32,
+            pt_x: 0,
+            pt_y: 0,
+            f_nc: 0,
+            f_wide: 1,
+        };
+        std::ptr::copy_nonoverlapping(&df as *const DropFiles as *const u8, ptr, header_size);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr() as *const u8,
+            ptr.add(header_size),
+            wide.len() * 2,
+        );
+        let _ = GlobalUnlock(hglobal);
+
+        if let Err(e) = OpenClipboard(None) {
+            let _ = GlobalFree(Some(hglobal));
+            return Err(format!("OpenClipboard gagal: {e}"));
+        }
+        let _ = EmptyClipboard();
+        // CF_HDROP = 15; if SetClipboardData succeeds, the OS owns hglobal.
+        let set_res = SetClipboardData(15, Some(HANDLE(hglobal.0)));
+        let _ = CloseClipboard();
+        if let Err(e) = set_res {
+            let _ = GlobalFree(Some(hglobal));
+            return Err(format!("SetClipboardData gagal: {e}"));
+        }
+        let _ = HGLOBAL::default(); // keep import clean
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn copy_file_to_clipboard(_path: String) -> Result<(), String> {
+    Err("Salin file ke clipboard hanya tersedia di Windows.".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -3661,7 +3822,8 @@ pub fn run() {
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
                 .title("Sodium")
                 .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0);
+                .min_inner_size(900.0, 600.0)
+                .maximized(true);
             if let Some(saved) = load_window_state(app.handle()) {
                 win_builder = win_builder.inner_size(saved.width, saved.height);
                 if let (Some(x), Some(y)) = (saved.x, saved.y) {
@@ -3762,6 +3924,9 @@ pub fn run() {
             reload_service,
             reveal_file,
             open_file,
+            copy_file_to_clipboard,
+            print_active_service,
+            print_link_popup,
             download_cancel,
             download_pause,
             download_resume,
@@ -3786,7 +3951,21 @@ pub fn run() {
             lock_hello_disable,
             lock_hello_verify,
             set_lock_idle,
-            set_app_locked
+            set_app_locked,
+            agent::agent_set_config,
+            agent::agent_test_telegram,
+            agent::agent_test_telegram_send,
+            agent::agent_detect_chat_id,
+            agent::agent_send,
+            agent::agent_abort,
+            agent::agent_history,
+            agent::agent_clear_history,
+            agent::agent_fetch_models,
+            agent::agent_confirm,
+            agent::agent_list_skills,
+            agent::agent_add_skill_file,
+            agent::agent_save_skill,
+            agent::agent_delete_skill
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
