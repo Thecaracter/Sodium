@@ -64,7 +64,7 @@ pub struct AgentState {
     pub msg_seq: u64,
     pub eval_seq: u64,
     pub confirm_seq: u64,
-    pub pending_evals: HashMap<String, mpsc::Sender<Result<String, String>>>,
+    pub pending_evals: HashMap<String, (String, mpsc::Sender<Result<String, String>>)>,
     pub pending_confirm: Option<PendingConfirm>,
     pub last_order_snapshot: HashMap<String, HashSet<String>>,
     pub last_poll_status: Option<String>,
@@ -670,13 +670,20 @@ fn capture_webview_png(_app: &AppHandle, _service_id: &str) -> Result<Vec<u8>, S
 // Browser Controller (eval JS + WebMessage result bridge)
 // ============================================================================
 
-pub fn handle_eval_result(state: &AppState, v: &serde_json::Value) {
+pub fn handle_eval_result(state: &AppState, sender_service_id: &str, v: &serde_json::Value) {
     let Some(req_id) = v.get("reqId").and_then(|x| x.as_str()) else {
         return;
     };
     let tx = {
         let mut ag = state.agent.lock().unwrap();
-        ag.pending_evals.remove(req_id)
+        let matches_sender = ag
+            .pending_evals
+            .get(req_id)
+            .is_some_and(|(expected_id, _)| expected_id == sender_service_id);
+        if !matches_sender {
+            return;
+        }
+        ag.pending_evals.remove(req_id).map(|(_, sender)| sender)
     };
     let Some(sender) = tx else {
         return;
@@ -730,9 +737,12 @@ fn eval_service_js(
         let state = app.state::<AppState>();
         let mut ag = state.agent.lock().unwrap();
         ag.eval_seq += 1;
-        let id = format!("ag-eval-{}", ag.eval_seq);
+        let nonce = crate::random_token()
+            .map(|b| crate::b64_encode(&b))
+            .unwrap_or_else(|_| format!("{}-{}", now_ms(), ag.eval_seq));
+        let id = format!("ag-eval-{nonce}");
         let (tx, rx) = mpsc::channel();
-        ag.pending_evals.insert(id.clone(), tx);
+        ag.pending_evals.insert(id.clone(), (svc.id.clone(), tx));
         (id, rx)
     };
 
@@ -1019,13 +1029,13 @@ fn agent_tools_schema() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Buat file laporan/CSV/teks di folder Unduhan (Downloads) dan kirim ke Telegram bila terhubung.",
+                "description": "Buat file laporan/CSV/teks di folder Unduhan (Downloads). Pengiriman ke Telegram opsional (default false, butuh konfirmasi user).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "filename": { "type": "string", "description": "Nama file (mis. pesanan_hari_ini.csv)" },
                         "content": { "type": "string", "description": "Isi file teks/CSV/JSON/MD" },
-                        "send_to_telegram": { "type": "boolean", "description": "Kirim file ke Telegram juga (default true)" }
+                        "send_to_telegram": { "type": "boolean", "description": "Kirim file ke Telegram juga (default false; meminta konfirmasi user)" }
                     },
                     "required": ["filename", "content"]
                 }
@@ -1035,13 +1045,13 @@ fn agent_tools_schema() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "capture_screenshot",
-                "description": "Ambil screenshot halaman webview layanan sebagai PNG, simpan ke Downloads, dan kirim ke Telegram.",
+                "description": "Ambil screenshot halaman webview layanan sebagai PNG dan simpan ke Downloads. Pengiriman ke Telegram opsional (default false, butuh konfirmasi user).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "service_id": { "type": "string" },
                         "caption": { "type": "string", "description": "Keterangan gambar opsional" },
-                        "send_to_telegram": { "type": "boolean", "description": "Kirim gambar ke Telegram (default true)" }
+                        "send_to_telegram": { "type": "boolean", "description": "Kirim gambar ke Telegram (default false; meminta konfirmasi user)" }
                     },
                     "required": ["service_id"]
                 }
@@ -1396,7 +1406,7 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
             let send_tg = args
                 .get("send_to_telegram")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
             if !valid_skill_name(fname) {
                 return "ERROR: Nama file tidak valid".to_string();
             }
@@ -1413,15 +1423,24 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
             }
             let mut tg_note = String::new();
             if send_tg {
-                let st = app.state::<AppState>();
-                let (tok, cid) = {
-                    let ag = st.agent.lock().unwrap();
-                    (ag.tg_token.clone(), ag.tg_chat_id)
-                };
-                if let (Some(t), Some(c)) = (tok, cid) {
-                    match tg_send_multipart(&t, "sendDocument", "document", c, fname, content.as_bytes(), Some(fname)) {
-                        Ok(_) => tg_note = " & terkirim ke Telegram".to_string(),
-                        Err(e) => tg_note = format!(" (gagal kirim Telegram: {e})"),
+                emit_status(app, "thinking", "Menunggu konfirmasi kirim file ke Telegram…");
+                if !ask_confirmation(
+                    app,
+                    &format!("Kirim file '{fname}' ke Telegram?"),
+                    &format!("Ukuran: {} bytes", content.len()),
+                ) {
+                    tg_note = " (pengiriman Telegram dibatalkan pengguna)".to_string();
+                } else {
+                    let st = app.state::<AppState>();
+                    let (tok, cid) = {
+                        let ag = st.agent.lock().unwrap();
+                        (ag.tg_token.clone(), ag.tg_chat_id)
+                    };
+                    if let (Some(t), Some(c)) = (tok, cid) {
+                        match tg_send_multipart(&t, "sendDocument", "document", c, fname, content.as_bytes(), Some(fname)) {
+                            Ok(_) => tg_note = " & terkirim ke Telegram".to_string(),
+                            Err(e) => tg_note = format!(" (gagal kirim Telegram: {e})"),
+                        }
                     }
                 }
             }
@@ -1432,7 +1451,7 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
             let send_tg = args
                 .get("send_to_telegram")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
             emit_status(app, "thinking", &format!("Mengambil screenshot {svc_id}…"));
             match capture_webview_png(app, svc_id) {
                 Ok(png) => {
@@ -1448,15 +1467,24 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
                     let _ = std::fs::write(&target, &png);
                     let mut tg_note = String::new();
                     if send_tg {
-                        let st = app.state::<AppState>();
-                        let (tok, cid) = {
-                            let ag = st.agent.lock().unwrap();
-                            (ag.tg_token.clone(), ag.tg_chat_id)
-                        };
-                        if let (Some(t), Some(c)) = (tok, cid) {
-                            match tg_send_multipart(&t, "sendPhoto", "photo", c, &fname, &png, caption) {
-                                Ok(_) => tg_note = " & terkirim ke Telegram".to_string(),
-                                Err(e) => tg_note = format!(" (gagal kirim Telegram: {e})"),
+                        emit_status(app, "thinking", "Menunggu konfirmasi kirim screenshot ke Telegram…");
+                        if !ask_confirmation(
+                            app,
+                            &format!("Kirim screenshot layanan '{svc_id}' ke Telegram?"),
+                            caption.unwrap_or(""),
+                        ) {
+                            tg_note = " (pengiriman Telegram dibatalkan pengguna)".to_string();
+                        } else {
+                            let st = app.state::<AppState>();
+                            let (tok, cid) = {
+                                let ag = st.agent.lock().unwrap();
+                                (ag.tg_token.clone(), ag.tg_chat_id)
+                            };
+                            if let (Some(t), Some(c)) = (tok, cid) {
+                                match tg_send_multipart(&t, "sendPhoto", "photo", c, &fname, &png, caption) {
+                                    Ok(_) => tg_note = " & terkirim ke Telegram".to_string(),
+                                    Err(e) => tg_note = format!(" (gagal kirim Telegram: {e})"),
+                                }
                             }
                         }
                     }

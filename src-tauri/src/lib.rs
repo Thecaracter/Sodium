@@ -185,6 +185,8 @@ struct AppState {
     gate_gen: std::sync::atomic::AtomicU64,
     /// Sodium AI Agent (v0.17.0): Telegram bot + panel chat state.
     agent: Mutex<agent::AgentState>,
+    /// Serialises service webview creation/eviction from background agent callers.
+    service_lifecycle: Mutex<()>,
     /// True while service webviews are hidden because a UI panel
     /// is open (see set_services_visible). The layout pass reads
     /// it so a resize or split change mid-panel cannot flash the
@@ -1713,7 +1715,7 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     let state = app.state::<AppState>();
     match msg_type {
         Some("agent_res") => {
-            agent::handle_eval_result(&state, &v);
+            agent::handle_eval_result(&state, id, &v);
         }
         Some("notif") => {
             // Recorded for the notification panel (v0.11.0),
@@ -1940,7 +1942,9 @@ async fn start_service_hidden(
 }
 
 /// Pastikan webview layanan tersedia untuk Agent (dipanggil dari thread latar).
-/// Jika belum hidup, buat di thread utama dalam posisi terparkir off-screen.
+/// Mengikuti disiplin lifecycle yang sama dengan `switch_service`: kunci
+/// `service_lifecycle`, evict sebelum create jika perlu, `retain` + `insert(0)`
+/// di `alive_mru`, serta `evict_over_limit` sesudahnya.
 pub(crate) fn ensure_service_webview(
     app: &tauri::AppHandle,
     id: &str,
@@ -1960,24 +1964,37 @@ pub(crate) fn ensure_service_webview(
     app.run_on_main_thread(move || {
         let res = (|| {
             let state = app_clone.state::<AppState>();
+            let _lifecycle = state.service_lifecycle.lock().unwrap();
+            let lbl = label_for(&id_s);
+            if app_clone.get_webview(&lbl).is_some() {
+                return Ok(());
+            }
             let window = state
                 .main_window
                 .lock()
                 .unwrap()
                 .clone()
                 .ok_or_else(|| "main window missing".to_string())?;
+            if !state.pinned.lock().unwrap().contains(&id_s) {
+                let max = *state.max_alive.lock().unwrap();
+                if max > 0 {
+                    evict_down_to(&app_clone, &state, max - 1);
+                }
+            }
             create_service_webview(&app_clone, &state, &window, &id_s, &url_s)?;
-            if let Some(wv) = app_clone.get_webview(&label_for(&id_s)) {
+            if let Some(wv) = app_clone.get_webview(&lbl) {
                 let z = state.zoom.lock().unwrap().get(&id_s).copied().unwrap_or(1.0);
                 let _ = wv.set_zoom(z);
                 park_webview(&wv);
             }
-            let mut mru = state.alive_mru.lock().unwrap();
-            let lbl = label_for(&id_s);
-            if !mru.contains(&lbl) {
-                mru.push(lbl);
+            ensure_bridge_attached(&app_clone, &state, &id_s);
+            {
+                let mut mru = state.alive_mru.lock().unwrap();
+                mru.retain(|l| l != &lbl);
+                mru.insert(0, lbl);
             }
             layout_services(&app_clone, &state, &window);
+            evict_over_limit(&app_clone, &state);
             Ok(())
         })();
         let _ = tx.send(res);
@@ -3283,7 +3300,7 @@ pub(crate) fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<V
 /// The lock token: 32 bytes from the Windows cryptographic
 /// RNG (BCryptGenRandom with the system-preferred RNG).
 #[cfg(windows)]
-fn random_token() -> Result<Vec<u8>, String> {
+pub(crate) fn random_token() -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
         BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
     };
@@ -3296,7 +3313,7 @@ fn random_token() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn random_token() -> Result<Vec<u8>, String> {
+pub(crate) fn random_token() -> Result<Vec<u8>, String> {
     Err("RNG sistem hanya tersedia di Windows.".to_string())
 }
 
@@ -3827,8 +3844,7 @@ pub fn run() {
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
                 .title("Sodium")
                 .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0)
-                .maximized(true);
+                .min_inner_size(900.0, 600.0);
             if let Some(saved) = load_window_state(app.handle()) {
                 win_builder = win_builder.inner_size(saved.width, saved.height);
                 if let (Some(x), Some(y)) = (saved.x, saved.y) {
