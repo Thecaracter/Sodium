@@ -71,7 +71,7 @@ const store = {
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.agent.enabled", "sodium.agent.tgToken", "sodium.agent.tgChatId", "sodium.agent.apiBase", "sodium.agent.apiKey", "sodium.agent.model", "sodium.agent.allowedServices", "sodium.agent.pollEnabled"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.agent.enabled", "sodium.agent.tgChatId", "sodium.agent.apiBase", "sodium.agent.model", "sodium.agent.allowedServices", "sodium.agent.pollEnabled"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -4871,20 +4871,41 @@ function agentAllowedSet() {
   return new Set();
 }
 
+let agentSecrets = { tgToken: "", apiKey: "" };
+let agentSecretsReady = false;
+
+async function initAgentSecrets() {
+  if (agentSecretsReady) return;
+  const legacyTg = localStorage.getItem("sodium.agent.tgToken") || "";
+  const legacyApi = localStorage.getItem("sodium.agent.apiKey") || "";
+  if (legacyTg || legacyApi) {
+    await invoke("agent_save_secrets", { tgToken: legacyTg, apiKey: legacyApi }).catch(() => {});
+    localStorage.removeItem("sodium.agent.tgToken");
+    localStorage.removeItem("sodium.agent.apiKey");
+  }
+  try {
+    const sec = await invoke("agent_load_secrets");
+    agentSecrets.tgToken = (sec && sec.tg_token) || "";
+    agentSecrets.apiKey = (sec && sec.api_key) || "";
+  } catch {}
+  agentSecretsReady = true;
+}
+
 function agentCfg() {
   return {
     enabled: localStorage.getItem("sodium.agent.enabled") === "1",
-    tgToken: localStorage.getItem("sodium.agent.tgToken") || "",
+    tgToken: agentSecrets.tgToken,
     tgChatId: localStorage.getItem("sodium.agent.tgChatId") || "",
     apiBase: localStorage.getItem("sodium.agent.apiBase") || "",
-    apiKey: localStorage.getItem("sodium.agent.apiKey") || "",
+    apiKey: agentSecrets.apiKey,
     model: localStorage.getItem("sodium.agent.model") || "",
     pollEnabled: localStorage.getItem("sodium.agent.pollEnabled") !== "0",
     allowed: agentAllowedSet(),
   };
 }
 
-function pushAgentConfig() {
+async function pushAgentConfig() {
+  await initAgentSecrets();
   const c = agentCfg();
   el("agentDot").hidden = !c.enabled;
   paintAgentStatus();
@@ -5336,8 +5357,8 @@ function scheduleAgentTokenCheck(tok) {
 
 el("agentTgToken").addEventListener("input", () => {
   const val = el("agentTgToken").value.trim();
-  localStorage.setItem("sodium.agent.tgToken", val);
-  scheduleConfigSave();
+  agentSecrets.tgToken = val;
+  invoke("agent_save_secrets", { tgToken: agentSecrets.tgToken, apiKey: agentSecrets.apiKey }).catch(() => {});
   pushAgentConfig();
   scheduleAgentTokenCheck(val);
 });
@@ -5394,8 +5415,8 @@ el("agentApiBase").addEventListener("input", () => {
   pushAgentConfig();
 });
 el("agentApiKey").addEventListener("input", () => {
-  localStorage.setItem("sodium.agent.apiKey", el("agentApiKey").value.trim());
-  scheduleConfigSave();
+  agentSecrets.apiKey = el("agentApiKey").value.trim();
+  invoke("agent_save_secrets", { tgToken: agentSecrets.tgToken, apiKey: agentSecrets.apiKey }).catch(() => {});
   pushAgentConfig();
 });
 el("agentApiKeyShow").addEventListener("click", () => {

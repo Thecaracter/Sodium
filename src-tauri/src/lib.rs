@@ -3023,17 +3023,22 @@ fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
     let Some(obj) = incoming.as_object_mut() else {
         return data;
     };
-    if obj.contains_key("sodium.lock") {
-        return data;
-    }
     let Ok(text) = std::fs::read_to_string(path) else {
         return data;
     };
     let Ok(existing) = serde_json::from_str::<serde_json::Value>(&text) else {
         return data;
     };
-    if let Some(lock) = existing.get("sodium.lock") {
-        obj.insert("sodium.lock".to_string(), lock.clone());
+    let mut changed = false;
+    for key in ["sodium.lock", "sodium.agentSecrets"] {
+        if !obj.contains_key(key) {
+            if let Some(val) = existing.get(key) {
+                obj.insert(key.to_string(), val.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
         if let Ok(out) = serde_json::to_string(&incoming) {
             return out;
         }
@@ -3085,7 +3090,7 @@ fn config_file_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path().app_data_dir().ok().map(|d| d.join("config.json"))
 }
 
-fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
+pub(crate) fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
     let Some(path) = config_file_path(app) else {
         return serde_json::Value::Null;
     };
@@ -3095,7 +3100,7 @@ fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
     serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
 }
 
-fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join("config.json.tmp");
@@ -3132,7 +3137,7 @@ fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result
 
 /// Minimal standard-base64 codec for the DPAPI blobs — small
 /// enough to write by hand rather than take a dependency for.
-fn b64_encode(data: &[u8]) -> String {
+pub(crate) fn b64_encode(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
@@ -3150,7 +3155,7 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-fn b64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -3194,7 +3199,7 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
 /// (the PIN). CRYPTPROTECT_UI_FORBIDDEN guarantees no system
 /// prompt can ever appear from this call.
 #[cfg(windows)]
-fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -3229,14 +3234,14 @@ fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String>
 }
 
 #[cfg(not(windows))]
-fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     Err("DPAPI hanya tersedia di Windows.".to_string())
 }
 
 /// Trial decryption is the PIN check: DPAPI integrity makes a
 /// wrong entropy fail instead of returning garbage.
 #[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -3271,7 +3276,7 @@ fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, Strin
 }
 
 #[cfg(not(windows))]
-fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     Err("DPAPI hanya tersedia di Windows.".to_string())
 }
 
@@ -3965,7 +3970,9 @@ pub fn run() {
             agent::agent_list_skills,
             agent::agent_add_skill_file,
             agent::agent_save_skill,
-            agent::agent_delete_skill
+            agent::agent_delete_skill,
+            agent::agent_load_secrets,
+            agent::agent_save_secrets
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

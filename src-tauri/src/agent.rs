@@ -69,6 +69,67 @@ pub struct AgentState {
     pub last_order_snapshot: HashMap<String, HashSet<String>>,
     pub last_poll_status: Option<String>,
     pub history_loaded: bool,
+    pub secrets_loaded: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct AgentSecrets {
+    #[serde(default)]
+    pub tg_token: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
+fn load_secrets_from_store(app: &AppHandle) -> AgentSecrets {
+    let cfg = crate::read_config_value(app);
+    let Some(b64) = cfg.get("sodium.agentSecrets").and_then(|v| v.as_str()) else {
+        return AgentSecrets::default();
+    };
+    let Some(blob) = crate::b64_decode(b64) else {
+        return AgentSecrets::default();
+    };
+    let Ok(plain) = crate::dpapi_unprotect(&blob, None) else {
+        return AgentSecrets::default();
+    };
+    serde_json::from_slice(&plain).unwrap_or_default()
+}
+
+fn save_secrets_to_store(app: &AppHandle, secrets: &AgentSecrets) -> Result<(), String> {
+    let mut cfg = crate::read_config_value(app);
+    if !cfg.is_object() {
+        cfg = serde_json::json!({});
+    }
+    let obj = cfg.as_object_mut().expect("config object");
+    if secrets.tg_token.is_empty() && secrets.api_key.is_empty() {
+        obj.remove("sodium.agentSecrets");
+    } else {
+        let json = serde_json::to_vec(secrets).map_err(|e| e.to_string())?;
+        let blob = crate::dpapi_protect(&json, None)?;
+        obj.insert(
+            "sodium.agentSecrets".to_string(),
+            serde_json::Value::String(crate::b64_encode(&blob)),
+        );
+    }
+    crate::write_config_value(app, &cfg)
+}
+
+fn ensure_secrets_loaded(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let already = state.agent.lock().unwrap().secrets_loaded;
+    if already {
+        return;
+    }
+    let sec = load_secrets_from_store(app);
+    let mut ag = state.agent.lock().unwrap();
+    if !ag.secrets_loaded {
+        ag.secrets_loaded = true;
+        if ag.tg_token.is_none() && !sec.tg_token.is_empty() {
+            ag.tg_token = Some(sec.tg_token);
+        }
+        if ag.api_key.is_none() && !sec.api_key.is_empty() {
+            ag.api_key = Some(sec.api_key);
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -1562,6 +1623,7 @@ fn run_ai_task(
 
 pub fn ensure_workers_started(app: &AppHandle) {
     ensure_history_loaded(app);
+    ensure_secrets_loaded(app);
     let state = app.state::<AppState>();
     let mut ag = state.agent.lock().unwrap();
     if ag.workers_started {
@@ -2208,5 +2270,42 @@ pub fn agent_delete_skill(app: AppHandle, name: String) -> Result<(), String> {
     if p.exists() {
         std::fs::remove_file(p).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn agent_load_secrets(app: AppHandle, state: State<'_, AppState>) -> AgentSecrets {
+    ensure_secrets_loaded(&app);
+    let ag = state.agent.lock().unwrap();
+    AgentSecrets {
+        tg_token: ag.tg_token.clone().unwrap_or_default(),
+        api_key: ag.api_key.clone().unwrap_or_default(),
+    }
+}
+
+#[tauri::command]
+pub fn agent_save_secrets(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tg_token: String,
+    api_key: String,
+) -> Result<(), String> {
+    let sec = AgentSecrets {
+        tg_token: tg_token.trim().to_string(),
+        api_key: api_key.trim().to_string(),
+    };
+    save_secrets_to_store(&app, &sec)?;
+    let mut ag = state.agent.lock().unwrap();
+    ag.secrets_loaded = true;
+    ag.tg_token = if sec.tg_token.is_empty() {
+        None
+    } else {
+        Some(sec.tg_token)
+    };
+    ag.api_key = if sec.api_key.is_empty() {
+        None
+    } else {
+        Some(sec.api_key)
+    };
     Ok(())
 }
