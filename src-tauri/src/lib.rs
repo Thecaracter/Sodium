@@ -1772,7 +1772,7 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     let state = app.state::<AppState>();
     match msg_type {
         Some("agent_res") => {
-            agent::handle_eval_result(&state, &v);
+            agent::handle_eval_result(&state, id, &v);
         }
         Some("notif") => {
             // Recorded for the notification panel (v0.11.0),
@@ -3384,7 +3384,7 @@ pub(crate) fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<V
 /// The lock token: 32 bytes from the Windows cryptographic
 /// RNG (BCryptGenRandom with the system-preferred RNG).
 #[cfg(windows)]
-fn random_token() -> Result<Vec<u8>, String> {
+pub(crate) fn random_token() -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
         BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
     };
@@ -3397,7 +3397,7 @@ fn random_token() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn random_token() -> Result<Vec<u8>, String> {
+pub(crate) fn random_token() -> Result<Vec<u8>, String> {
     Err("RNG sistem hanya tersedia di Windows.".to_string())
 }
 
@@ -3932,8 +3932,7 @@ pub fn run() {
             let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
                 .title("Sodium Beta")
                 .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0)
-                .maximized(true);
+                .min_inner_size(900.0, 600.0);
             if let Some(saved) = load_window_state(app.handle()) {
                 win_builder = win_builder.inner_size(saved.width, saved.height);
                 if let (Some(x), Some(y)) = (saved.x, saved.y) {
