@@ -670,6 +670,8 @@ fn capture_webview_png(_app: &AppHandle, _service_id: &str) -> Result<Vec<u8>, S
 // Browser Controller (eval JS + WebMessage result bridge)
 // ============================================================================
 
+const MAX_EVAL_RESULT_BYTES: usize = 64 * 1024;
+
 pub fn handle_eval_result(state: &AppState, sender_service_id: &str, v: &serde_json::Value) {
     let Some(req_id) = v.get("reqId").and_then(|x| x.as_str()) else {
         return;
@@ -695,7 +697,11 @@ pub fn handle_eval_result(state: &AppState, sender_service_id: &str, v: &serde_j
             Some(other) => other.to_string(),
             None => String::new(),
         };
-        let _ = sender.send(Ok(data));
+        if data.len() > MAX_EVAL_RESULT_BYTES {
+            let _ = sender.send(Err("Hasil eval melebihi batas 64 KB dan ditolak.".to_string()));
+        } else {
+            let _ = sender.send(Ok(data));
+        }
     } else {
         let err = v
             .get("err")
