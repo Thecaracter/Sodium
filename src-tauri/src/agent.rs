@@ -10,6 +10,14 @@ use crate::AppState;
 const MAX_HISTORY: usize = 100;
 const MAX_ITERATIONS: usize = 10;
 
+const MAX_MEMORIES: usize = 200;
+const MAX_MEMORY_TEXT: usize = 200;
+const MAX_RECALL: usize = 5;
+const MAX_CSV_ROWS: usize = 50;
+const MAX_CSV_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CELL_CHARS: usize = 100;
+const MAX_TABLE_CHARS: usize = 12_000;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt: u64,
@@ -78,6 +86,17 @@ pub struct AgentSecrets {
     pub tg_token: String,
     #[serde(default)]
     pub api_key: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AgentMemory {
+    pub id: String,
+    pub text: String,
+    pub tags: Vec<String>,
+    pub importance: u8,
+    pub created: u64,
+    pub updated: u64,
+    pub used: u64,
 }
 
 fn load_secrets_from_store(app: &AppHandle) -> AgentSecrets {
@@ -178,6 +197,121 @@ fn save_history_to_disk(app: &AppHandle, history: &[AgentMessage]) {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
+}
+
+// ============================================================================
+// Memori agent (fakta pendek, hemat token)
+// Disimpan di agent_memory.json di folder data aplikasi — BUKAN di CFG_KEYS,
+// supaya tidak ikut ter-ekspor bersama konfigurasi.
+// ============================================================================
+
+fn memory_file_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("agent_memory.json"))
+}
+
+fn load_memories(app: &AppHandle) -> Vec<AgentMemory> {
+    memory_file_path(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_memories(app: &AppHandle, memories: &[AgentMemory]) {
+    let Some(path) = memory_file_path(app) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(memories) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Tolak penyimpanan secret ke memori. Token/API key tetap hanya
+/// boleh hidup terenkripsi DPAPI (lihat AgentSecrets).
+fn looks_like_secret(text: &str) -> bool {
+    let low = text.to_lowercase();
+    [
+        "api_key", "apikey", "api-key", "api key", "token", "secret", "password", "passwd",
+        "sk-", "bearer", "tg_token", "private key",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+fn memory_words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// Cari memori yang relevan dengan query (cocok kata kunci di tag/teks).
+/// Mengembalikan maks `limit` memori; tiap yang terambil dihitung
+/// pemakaiannya (`used`) supaya yang sering dipakai lebih awet.
+fn recall_memories(app: &AppHandle, query: &str, limit: usize) -> Vec<AgentMemory> {
+    let mut all = load_memories(app);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let qwords = memory_words(query);
+    if qwords.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(i64, AgentMemory)> = all
+        .iter()
+        .map(|m| {
+            let mut score: i64 = 0;
+            let text_l = m.text.to_lowercase();
+            let tags_l: Vec<String> = m.tags.iter().map(|t| t.to_lowercase()).collect();
+            for w in &qwords {
+                if tags_l.iter().any(|t| t == w) {
+                    score += 3;
+                } else if tags_l.iter().any(|t| t.contains(w.as_str())) {
+                    score += 1;
+                }
+                if text_l.contains(w.as_str()) {
+                    score += 1;
+                }
+            }
+            (score + m.importance as i64, m.clone())
+        })
+        .filter(|(s, _)| *s > 3)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.updated.cmp(&a.1.updated)));
+    let top: Vec<AgentMemory> = scored.into_iter().take(limit).map(|(_, m)| m).collect();
+    if !top.is_empty() {
+        let ids: HashSet<&str> = top.iter().map(|m| m.id.as_str()).collect();
+        for m in all.iter_mut() {
+            if ids.contains(m.id.as_str()) {
+                m.used += 1;
+            }
+        }
+        save_memories(app, &all);
+    }
+    top
+}
+
+/// Blok fakta pendek (maks 5) untuk disuntikkan ke konteks tugas.
+/// Mengembalikan string kosong kalau tidak ada yang cocok.
+fn memory_context_block(app: &AppHandle, query: &str) -> String {
+    let found = recall_memories(app, query, MAX_RECALL);
+    if found.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for m in found {
+        out.push_str(&format!("- {}\n", m.text));
+    }
+    out
 }
 
 fn skills_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
@@ -966,7 +1100,9 @@ fn build_system_prompt(app: &AppHandle, services: &[AgentServiceInfo]) -> String
          1. Jika ada skill/SOP yang relevan (misalnya untuk create resi), panggil `read_skill` terlebih dahulu untuk mengikuti instruksinya.\n\
          2. Gunakan `scrape_structured` untuk membaca pesanan atau chat Shopee/Tokopedia, atau `scrape_text` untuk halaman umum.\n\
          3. Jangan pernah mengarang data pesanan/stok/chat; laporkan sesuai hasil scrape.\n\
-         4. Aksi yang mengubah data (click / type_text) akan meminta konfirmasi pengguna secara otomatis."
+         4. Aksi yang mengubah data (click / type_text) akan meminta konfirmasi pengguna secara otomatis.\n\
+         5. Jika pengguna menyampaikan fakta yang layak diingat (nama toko, preferensi, pola kerja), panggil `remember` (maks 200 karakter). Jangan pernah simpan token, API key, atau password ke memori.\n\
+         6. Untuk data tabel (CSV/Sheets), pakai `read_csv`/`read_sheet` dengan limit dan mode summary; jangan pernah minta seluruh isi file."
     )
 }
 
@@ -1155,6 +1291,89 @@ fn agent_tools_schema() -> serde_json::Value {
         {
             "type": "function",
             "function": {
+                "name": "remember",
+                "description": "Simpan fakta pendek tentang pengguna/toko (maks 200 karakter). Jangan simpan secret.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "Fakta singkat" },
+                        "tags": { "type": "string", "description": "Kata kunci, pisah koma (opsional)" },
+                        "importance": { "type": "integer", "description": "1-3, default 2 (opsional)" }
+                    },
+                    "required": ["text"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "recall_memories",
+                "description": "Cari memori tersimpan berdasarkan kata kunci (maks 5).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Kata kunci pencarian" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "forget_memory",
+                "description": "Hapus satu memori berdasarkan id dari recall_memories.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "ID memori" }
+                    },
+                    "required": ["id"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_csv",
+                "description": "Baca file CSV lokal per halaman (maks 50 baris) atau ringkasannya.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Path file atau nama file di folder Unduhan" },
+                        "columns": { "type": "string", "description": "Nama kolom, pisah koma (opsional)" },
+                        "filter": { "type": "string", "description": "Teks yang harus ada di baris (opsional)" },
+                        "limit": { "type": "integer", "description": "Maks baris, default 50 (opsional)" },
+                        "offset": { "type": "integer", "description": "Mulai dari baris ke-n (opsional)" },
+                        "summary": { "type": "boolean", "description": "true = ringkasan saja (opsional)" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_sheet",
+                "description": "Baca Google Sheets lewat ekspor CSV, per halaman atau ringkasannya.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "URL atau ID Google Sheets" },
+                        "gid": { "type": "integer", "description": "ID tab (gid), default 0 (opsional)" },
+                        "columns": { "type": "string", "description": "Nama kolom, pisah koma (opsional)" },
+                        "filter": { "type": "string", "description": "Teks yang harus ada di baris (opsional)" },
+                        "limit": { "type": "integer", "description": "Maks baris, default 50 (opsional)" },
+                        "offset": { "type": "integer", "description": "Mulai dari baris ke-n (opsional)" },
+                        "summary": { "type": "boolean", "description": "true = ringkasan saja (opsional)" }
+                    },
+                    "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "request_confirm",
                 "description": "Minta konfirmasi pengguna sebelum melanjutkan aksi penting.",
                 "parameters": {
@@ -1303,6 +1522,285 @@ fn structured_scraper_js(scraper: &str) -> &'static str {
     }
 }
 
+// ============================================================================
+// Baca tabel (CSV / Google Sheets) hemat token — std-only, tanpa crate baru.
+// .xlsx TIDAK didukung: parsing .xlsx butuh ZIP+XML tanpa crate standar;
+// pengguna bisa Save-as-CSV atau memakai Google Sheets (read_sheet).
+// ============================================================================
+
+fn detect_csv_delim(first_line: &str) -> char {
+    let tabs = first_line.matches('\t').count();
+    let commas = first_line.matches(',').count();
+    if tabs > 0 && commas == 0 {
+        '\t'
+    } else {
+        ','
+    }
+}
+
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first_line = text.lines().next().unwrap_or("");
+    let delim = detect_csv_delim(first_line);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else if c == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            row.push(std::mem::take(&mut field));
+        } else if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+        } else if c == '\n' {
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+        } else {
+            field.push(c);
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows.retain(|r| !(r.len() == 1 && r[0].trim().is_empty()));
+    rows
+}
+
+fn parse_decimal(s: &str) -> Option<f64> {
+    let t = s.trim().replace(' ', "");
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(v) = t.parse::<f64>() {
+        return Some(v);
+    }
+    // Format Indonesia: 1.234.567,89 -> 1234567.89 ; 12,5 -> 12.5
+    if t.contains(',') {
+        let norm = t.replace('.', "").replace(',', ".");
+        return norm.parse::<f64>().ok();
+    }
+    None
+}
+
+fn clip_cell(s: &str) -> String {
+    s.chars().take(MAX_CELL_CHARS).collect()
+}
+
+fn table_args(args: &serde_json::Value) -> (Vec<String>, String, usize, usize, bool) {
+    let columns: Vec<String> = args
+        .get("columns")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .split(',')
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let filter = args
+        .get("filter")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(MAX_CSV_ROWS as u64)
+        .clamp(1, MAX_CSV_ROWS as u64) as usize;
+    let offset = args
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let summary = args
+        .get("summary")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (columns, filter, limit, offset, summary)
+}
+
+/// Ubah baris CSV mentah jadi JSON ringkas + paginasi.
+/// Tidak pernah mengembalikan seluruh isi file: maks 50 baris,
+/// tiap sel maks 100 karakter, total maks ~12 KB.
+fn csv_table_output(
+    rows: Vec<Vec<String>>,
+    columns: &[String],
+    filter: &str,
+    limit: usize,
+    offset: usize,
+    summary: bool,
+) -> String {
+    if rows.is_empty() {
+        return "{\"error\":\"File kosong atau tidak ada baris data.\"}".to_string();
+    }
+    let headers: Vec<String> = rows[0].iter().map(|h| h.trim().to_string()).collect();
+    let mut data: Vec<Vec<String>> = rows.into_iter().skip(1).collect();
+    // Pilih kolom berdasarkan nama header (case-insensitive).
+    let mut col_idx: Vec<usize> = Vec::new();
+    if columns.is_empty() {
+        col_idx = (0..headers.len()).collect();
+    } else {
+        for want in columns {
+            if let Some(i) = headers.iter().position(|h| h.eq_ignore_ascii_case(want)) {
+                if !col_idx.contains(&i) {
+                    col_idx.push(i);
+                }
+            }
+        }
+        if col_idx.is_empty() {
+            return "{\"error\":\"Nama kolom tidak ditemukan di header.\"}".to_string();
+        }
+    }
+    let shown_headers: Vec<String> = col_idx.iter().map(|&i| headers[i].clone()).collect();
+    // Filter substring (case-insensitive) pada teks baris.
+    let filter_l = filter.to_lowercase();
+    if !filter_l.is_empty() {
+        data.retain(|r| r.join(" ").to_lowercase().contains(filter_l.as_str()));
+    }
+    let total = data.len();
+    if summary {
+        let mut numeric = serde_json::Map::new();
+        for &i in &col_idx {
+            let mut vals: Vec<f64> = Vec::new();
+            for r in &data {
+                if let Some(v) = r.get(i).and_then(|c| parse_decimal(c)) {
+                    vals.push(v);
+                }
+            }
+            if !vals.is_empty() {
+                let sum: f64 = vals.iter().sum();
+                let min = vals.iter().cloned().fold(f64::INFINITY, f64::min);
+                let max = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let avg = sum / vals.len() as f64;
+                numeric.insert(
+                    headers[i].clone(),
+                    serde_json::json!({
+                        "count": vals.len(),
+                        "sum": (sum * 100.0).round() / 100.0,
+                        "min": min,
+                        "max": max,
+                        "avg": (avg * 100.0).round() / 100.0
+                    }),
+                );
+            }
+        }
+        let sample: Vec<Vec<String>> = data
+            .iter()
+            .take(3)
+            .map(|r| {
+                col_idx
+                    .iter()
+                    .map(|&i| clip_cell(r.get(i).map(|s| s.as_str()).unwrap_or("")))
+                    .collect()
+            })
+            .collect();
+        let out = serde_json::json!({
+            "mode": "summary",
+            "total_rows": total,
+            "columns": shown_headers,
+            "numeric": numeric,
+            "sample_rows": sample
+        });
+        return serde_json::to_string(&out).unwrap_or_default();
+    }
+    let page: Vec<Vec<String>> = data
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|r| {
+            col_idx
+                .iter()
+                .map(|&i| clip_cell(r.get(i).map(|s| s.as_str()).unwrap_or("")))
+                .collect()
+        })
+        .collect();
+    let returned = page.len();
+    let has_more = offset + returned < total;
+    let out = serde_json::json!({
+        "mode": "rows",
+        "total_rows": total,
+        "returned": returned,
+        "offset": offset,
+        "has_more": has_more,
+        "columns": shown_headers,
+        "rows": page
+    });
+    let mut s = serde_json::to_string(&out).unwrap_or_default();
+    if s.len() > MAX_TABLE_CHARS {
+        s.truncate(MAX_TABLE_CHARS);
+    }
+    s
+}
+
+fn resolve_csv_path(app: &AppHandle, path: &str) -> Result<std::path::PathBuf, String> {
+    let p = std::path::Path::new(path.trim());
+    let full = if p.components().count() <= 1 {
+        // Nama file saja: cari di folder Unduhan (tempat write_file menyimpan).
+        let dl_dir = app.state::<AppState>().download_dir.lock().unwrap().clone();
+        let out_dir = if dl_dir.as_os_str().is_empty() {
+            app.path().download_dir().unwrap_or_else(|_| std::env::temp_dir())
+        } else {
+            dl_dir
+        };
+        out_dir.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let ext = full
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if !matches!(ext.as_str(), "csv" | "tsv" | "txt") {
+        return Err("Hanya file .csv / .tsv / .txt yang boleh dibaca.".to_string());
+    }
+    let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+    if size > MAX_CSV_BYTES {
+        return Err("File terlalu besar (maks 2 MB).".to_string());
+    }
+    Ok(full)
+}
+
+fn sheet_export_url(input: &str, gid: i64) -> Result<String, String> {
+    let s = input.trim();
+    let id = if let Some(pos) = s.find("/d/") {
+        s[pos + 3..].split('/').next().unwrap_or("").to_string()
+    } else if s.starts_with("http") {
+        return Err(
+            "URL Google Sheets tidak dikenali (harapkan tautan .../spreadsheets/d/<ID>/...)."
+                .to_string(),
+        );
+    } else {
+        s.split(['?', '#']).next().unwrap_or("").to_string()
+    };
+    if id.is_empty()
+        || id.len() > 100
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("ID atau URL Google Sheets tidak valid.".to_string());
+    }
+    Ok(format!(
+        "https://docs.google.com/spreadsheets/d/{id}/export?format=csv&gid={gid}"
+    ))
+}
 fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String {
     let svc_id = args
         .get("service_id")
@@ -1480,6 +1978,132 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
                 Err(e) => format!("ERROR: Gagal membaca skill '{fname}': {e}"),
             }
         }
+        "remember" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                return "ERROR: Teks memori kosong.".to_string();
+            }
+            if looks_like_secret(text) {
+                return "ERROR: Jangan simpan token, API key, atau password ke memori.".to_string();
+            }
+            let text: String = text.chars().take(MAX_MEMORY_TEXT).collect();
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .split(',')
+                .map(|t| t.trim().to_lowercase())
+                .filter(|t| !t.is_empty() && t.chars().count() <= 40)
+                .collect();
+            let importance = args
+                .get("importance")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2)
+                .clamp(1, 3) as u8;
+            let mut all = load_memories(app);
+            if all.iter().any(|m| m.text == text) {
+                return "Sudah tersimpan sebelumnya.".to_string();
+            }
+            let id = format!("mem-{}-{}", now_ms(), all.len());
+            all.push(AgentMemory {
+                id: id.clone(),
+                text,
+                tags,
+                importance,
+                created: now_ms(),
+                updated: now_ms(),
+                used: 0,
+            });
+            while all.len() > MAX_MEMORIES {
+                // Buang yang paling tidak penting / jarang dipakai / paling lama.
+                if let Some((idx, _)) = all
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, m)| (m.importance, m.used, m.updated))
+                {
+                    all.remove(idx);
+                } else {
+                    break;
+                }
+            }
+            save_memories(app, &all);
+            format!("Tersimpan ({}). Total memori: {}.", id, all.len())
+        }
+        "recall_memories" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let found = recall_memories(app, query, MAX_RECALL);
+            if found.is_empty() {
+                return "Tidak ada memori yang cocok.".to_string();
+            }
+            let items: Vec<serde_json::Value> = found
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id,
+                        "text": m.text,
+                        "tags": m.tags,
+                        "importance": m.importance,
+                        "used": m.used
+                    })
+                })
+                .collect();
+            serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+        }
+        "forget_memory" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let mut all = load_memories(app);
+            let before = all.len();
+            all.retain(|m| m.id != id);
+            if all.len() == before {
+                return "ERROR: id memori tidak ditemukan.".to_string();
+            }
+            save_memories(app, &all);
+            "Memori dihapus.".to_string()
+        }
+        "read_csv" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let full = match resolve_csv_path(app, path) {
+                Ok(p) => p,
+                Err(e) => return format!("ERROR: {e}"),
+            };
+            let bytes = match std::fs::read(&full) {
+                Ok(b) => b,
+                Err(e) => return format!("ERROR: Gagal membaca file: {e}"),
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let rows = parse_csv(&text);
+            let (columns, filter, limit, offset, summary) = table_args(args);
+            csv_table_output(rows, &columns, &filter, limit, offset, summary)
+        }
+        "read_sheet" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let gid = args.get("gid").and_then(|v| v.as_i64()).unwrap_or(0);
+            let export = match sheet_export_url(url, gid) {
+                Ok(u) => u,
+                Err(e) => return format!("ERROR: {e}"),
+            };
+            let (status, bytes) = match http_request("GET", &export, &[("Accept", "text/csv")], None, 30_000) {
+                Ok(r) => r,
+                Err(e) => return format!("ERROR: Gagal mengunduh sheet: {e}"),
+            };
+            if status == 401 || status == 403 || status == 404 {
+                return "ERROR: Sheet tidak bisa diakses (HTTP 403/404). Ubah sharing sheet ke 'Siapa saja yang memiliki link' (Viewer) atau File > Publikasikan ke web, lalu coba lagi.".to_string();
+            }
+            if status >= 400 {
+                return format!("ERROR: Google Sheets menjawab HTTP {status}.");
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if text.trim_start().starts_with('<') {
+                return "ERROR: Google mengembalikan halaman login, bukan data sheet. Ubah sharing sheet ke 'Siapa saja yang memiliki link' (Viewer) atau publikasikan ke web.".to_string();
+            }
+            let rows = parse_csv(&text);
+            let (columns, filter, limit, offset, summary) = table_args(args);
+            csv_table_output(rows, &columns, &filter, limit, offset, summary)
+        }
         "write_file" => {
             let fname = args.get("filename").and_then(|v| v.as_str()).unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -1626,8 +2250,14 @@ fn run_ai_task(
         Some(format!("Bearer {api_key}"))
     };
 
+    let mut sys_content = build_system_prompt(app, services);
+    let mem_block = memory_context_block(app, user_text);
+    if !mem_block.is_empty() {
+        sys_content.push_str("\n\nMemori tersimpan (fakta pendek, maks 5):\n");
+        sys_content.push_str(&mem_block);
+    }
     let mut messages = vec![
-        serde_json::json!({ "role": "system", "content": build_system_prompt(app, services) }),
+        serde_json::json!({ "role": "system", "content": sys_content }),
     ];
     // Sertakan hingga 6 pesan percakapan sebelumnya agar AI ingat konteks
     let skip_last = recent_history.len().saturating_sub(7);
