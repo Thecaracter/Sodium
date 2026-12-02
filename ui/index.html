@@ -322,6 +322,13 @@
             <div class="setGroup">
               <div class="setLabel">Pembaruan</div>
               <p class="setHelp">Periksa apakah ada versi Sodium yang lebih baru. Tombol "Cek update" di bar atas melakukan hal yang sama.</p>
+              <label class="mgSetItem"><span>Sumber pembaruan</span>
+                <select id="updateSourceSel" aria-label="Sumber pembaruan">
+                  <option value="fork">Fork — Thecaracter (AI Agent)</option>
+                  <option value="upstream">Pusat — aindranto (standar)</option>
+                </select>
+              </label>
+              <p class="setHelp">Fork adalah build ini: tetap mendapat pembaruan berisi AI Agent. Pusat adalah Sodium standar tanpa AI — memasangnya akan mengganti build ini dengan versi standar.</p>
               <div class="setBtnRow">
                 <button id="settingsUpdateBtn" class="btnGhost">Cek pembaruan</button>
               </div>

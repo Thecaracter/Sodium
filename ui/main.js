@@ -71,7 +71,7 @@ const store = {
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.agent.enabled", "sodium.agent.tgChatId", "sodium.agent.apiBase", "sodium.agent.model", "sodium.agent.allowedServices", "sodium.agent.pollEnabled"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.updateSource", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.agent.enabled", "sodium.agent.tgChatId", "sodium.agent.apiBase", "sodium.agent.model", "sodium.agent.allowedServices", "sodium.agent.pollEnabled"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -1956,6 +1956,7 @@ function paintSettings() {
   }
   el("defaultZoomSel").value = String(dz);
   el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
+  el("updateSourceSel").value = getUpdateSource();
   paintSettingsSection();
 }
 
@@ -2023,6 +2024,17 @@ el("settingsClose").addEventListener("click", async () => {
 el("settingsUpdateBtn").addEventListener("click", () => {
   if (pendingLatest) { openPanel(updatePanel); return; }
   checkUpdate(true);
+});
+el("updateSourceSel").addEventListener("change", () => {
+  const v = el("updateSourceSel").value === "upstream" ? "upstream" : "fork";
+  localStorage.setItem("sodium.updateSource", v); scheduleConfigSave();
+  // A pending result belongs to the old source: drop it so the dot
+  // and the panel never offer an installer from the other repo.
+  // (The downloaded file itself stays in the download history.)
+  pendingLatest = "";
+  updateAssetUrl = "";
+  installerPath = "";
+  refreshUpdateDot();
 });
 el("defaultZoomSel").addEventListener("change", () => {
   const v = parseFloat(el("defaultZoomSel").value);
@@ -3821,10 +3833,25 @@ el("permSave").addEventListener("click", async () => {
   await closePanels();
 });
 
-// Update check against the public GitHub repo: the latest release
+// Update check: the latest release from the chosen update source
 // is compared with the running version. The installer downloads
 // inside Sodium (the UI webview has the same download handler as
 // the service webviews); once it lands, the panel offers to run it.
+// Update source (fork build): "fork" (default) keeps this build on
+// the AI Agent line; "upstream" follows standard Sodium, which has
+// no AI — installing it replaces this build with the standard one.
+// Stored in localStorage (a CFG_KEYS entry, so it rides config.json
+// and exports); any unknown value means "fork".
+const UPDATE_SOURCES = {
+  fork: "https://api.github.com/repos/Thecaracter/Sodium/releases/latest",
+  upstream: "https://api.github.com/repos/aindranto/Sodium/releases/latest",
+};
+function getUpdateSource() {
+  return localStorage.getItem("sodium.updateSource") === "upstream" ? "upstream" : "fork";
+}
+function updateSourceUrl() {
+  return UPDATE_SOURCES[getUpdateSource()];
+}
 let appVer = "";
 let updateAssetUrl = "";
 let pendingLatest = "";
@@ -3850,7 +3877,7 @@ function versionNewer(latest, current) {
 
 async function checkUpdate(manual) {
   try {
-    const res = await fetch("https://api.github.com/repos/aindranto/Sodium/releases/latest", {
+    const res = await fetch(updateSourceUrl(), {
       headers: { "Accept": "application/vnd.github+json" },
     });
     if (!res.ok) throw new Error("http " + res.status);
@@ -4755,6 +4782,7 @@ async function applyImport(snap) {
   renderDlBtn();
   el("showNamesToggle").checked = showNames;
   el("maxAlive").value = localStorage.getItem("sodium.maxAlive") || "1";
+  el("updateSourceSel").value = getUpdateSource();
 
   // Push the restored settings into Rust. The maxAlive value
   // goes through parseInt with a hard fallback so a corrupt
