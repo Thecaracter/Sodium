@@ -444,12 +444,14 @@ fn logical_inner_size(window: &tauri::Window) -> LogicalSize<f64> {
 }
 
 /// Bounds for Sodium's own UI webview: the full window.
+#[cfg(not(target_os = "android"))]
 fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     (LogicalPosition::new(0.0, 0.0), logical_inner_size(window))
 }
 
 /// Bounds for a service webview: right of the sidebar, below the top
 /// bar.
+#[cfg(not(target_os = "android"))]
 fn service_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
     let w = size.width.max(SIDEBAR_W + 100.0);
@@ -462,6 +464,7 @@ fn service_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<
 
 /// Where inactive service webviews are parked: far outside every
 /// monitor, at their normal service-area size.
+#[cfg(not(target_os = "android"))]
 const PARK_POS: f64 = -32000.0;
 
 /// Park a service webview off-screen instead of hiding it.
@@ -475,16 +478,23 @@ const PARK_POS: f64 = -32000.0;
 /// visible and it runs exactly as if it were on screen; only its
 /// position is off-screen. (Eviction still destroys webviews as
 /// before — parking only replaces hiding.)
+#[cfg(not(target_os = "android"))]
 fn park_webview(wv: &tauri::Webview) {
     let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
     let _ = wv.show();
 }
+
+/// Android: tidak ada webview layanan yang diparkir (lihat
+/// `create_service_webview`).
+#[cfg(target_os = "android")]
+fn park_webview(_wv: &tauri::Webview) {}
 
 /// Clamp a split ratio so both panes keep at least MIN_PANE_W of
 /// the available width (or halve the space when there is not
 /// room for two minimum panes — impossible while the gate
 /// passes, but the clamp stays total). Returns the effective
 /// ratio: the main pane's share of `content_w - DIVIDER_W`.
+#[cfg(not(target_os = "android"))]
 fn clamp_split_ratio(ratio: f64, content_w: f64) -> f64 {
     let avail = (content_w - DIVIDER_W).max(0.0);
     if avail <= 0.0 {
@@ -504,6 +514,7 @@ fn clamp_split_ratio(ratio: f64, content_w: f64) -> f64 {
 /// the active service by exactly this much while a drawer
 /// is open, so the HTML drawer and the native service never
 /// overlap.
+#[cfg(not(target_os = "android"))]
 fn drawer_width(window: &tauri::Window) -> f64 {
     (380.0f64)
         .min(logical_inner_size(window).width - 108.0)
@@ -528,6 +539,7 @@ fn drawer_width(window: &tauri::Window) -> f64 {
 /// popup owns the screen (services_hidden / link_open) nothing
 /// is shown, but positions are still updated so the restore is
 /// exact.
+#[cfg(not(target_os = "android"))]
 fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) {
     let (cpos, csize) = service_bounds(window);
     let active = state.active.lock().unwrap().clone();
@@ -600,6 +612,11 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
         }
     }
 }
+
+/// Android: tidak ada webview layanan yang di-layout (lihat
+/// `create_service_webview`).
+#[cfg(target_os = "android")]
+fn layout_services(_app: &tauri::AppHandle, _state: &AppState, _window: &tauri::Window) {}
 
 /// The split view double gate: the monitor the window sits on
 /// must offer at least 1920 logical px of width (physical size /
@@ -891,6 +908,7 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
 
 /// Bounds for the link popup: floating over the content area with a
 /// margin on every side, below the top bar and the UI's link bar.
+#[cfg(not(target_os = "android"))]
 fn popup_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
     let x = SIDEBAR_W + 24.0;
@@ -903,6 +921,22 @@ fn popup_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f6
 /// Create one service webview (not yet shown): its own profile
 /// folder, link clicks diverted to the popup, downloads handled,
 /// title changes forwarded as unread counts.
+// Spike Android: Tauri mobile has no child webviews (`add_child`
+// is desktop-only), so services cannot be opened yet. The app
+// still compiles, launches and shows its UI; the agent's HTTP
+// and memory tools work. See the spike PR for next steps.
+#[cfg(target_os = "android")]
+fn create_service_webview(
+    _app: &tauri::AppHandle,
+    _state: &AppState,
+    _window: &tauri::Window,
+    _id: &str,
+    _url: &str,
+) -> Result<(), String> {
+    Err("Layanan belum didukung di Android (spike).".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
 fn create_service_webview(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -910,15 +944,6 @@ fn create_service_webview(
     id: &str,
     url: &str,
 ) -> Result<(), String> {
-    // Spike Android: Tauri mobile has no child webviews (`add_child`
-    // is desktop-only), so services cannot be opened yet. The app
-    // still compiles, launches and shows its UI; the agent's HTTP
-    // and memory tools work. See the spike PR for next steps.
-    #[cfg(target_os = "android")]
-    {
-        let _ = (app, state, window, id, url);
-        return Err("Layanan belum didukung di Android (spike).".to_string());
-    }
     let label = label_for(id);
     // Bump this id's profile generation BEFORE its folder is
     // (re)created (v0.16.3): a profile-delete retry still
@@ -1455,6 +1480,8 @@ fn settle_popup_close(app: &tauri::AppHandle) {
     state
         .popup_close_deferred
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Spike Android: `close` tidak ada di Webview mobile.
+    #[cfg(not(target_os = "android"))]
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.close();
     }
@@ -2072,6 +2099,8 @@ async fn start_service_hidden(
 
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_window("main") {
+        // Spike Android: `unminimize` tidak ada di Window mobile.
+        #[cfg(not(target_os = "android"))]
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -2095,6 +2124,8 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
     {
         return;
     }
+    // Spike Android: `close` tidak ada di Webview mobile.
+    #[cfg(not(target_os = "android"))]
     for wv in app.webviews().values() {
         if wv.label().starts_with("service-") || wv.label() == POPUP_LABEL {
             let _ = wv.close();
@@ -2260,6 +2291,8 @@ async fn switch_service(
     // unthrottled.
     *state.active.lock().unwrap() = Some(label.clone());
     layout_services(&app, &state, &window);
+    // Spike Android: `set_focus` tidak ada di Webview mobile.
+    #[cfg(not(target_os = "android"))]
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.set_focus();
     }
@@ -2328,6 +2361,9 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
         };
         match victim {
             Some(v) => {
+                // Spike Android: `close` tidak ada di Webview mobile
+                // (tidak ada webview layanan di Android).
+                #[cfg(not(target_os = "android"))]
                 if let Some(wv) = app.get_webview(&v) {
                     let _ = wv.close();
                 }
@@ -2365,6 +2401,8 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
     *state.services_hidden.lock().unwrap() = !visible;
     let link_open = *state.link_open.lock().unwrap();
     if !visible || link_open {
+        // Spike Android: `hide`/`show` tidak ada di Webview mobile.
+        #[cfg(not(target_os = "android"))]
         for wv in app.webviews().values() {
             if wv.label().starts_with("service-") {
                 let _ = wv.hide();
@@ -2381,6 +2419,7 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
+    #[cfg(not(target_os = "android"))]
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.hide();
     }
@@ -2410,19 +2449,25 @@ fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool
 /// open: the UI's link bar sits in the strip above the popup and would
 /// otherwise be covered by the (native) service webview.
 /// Async for the same WebView2 reason as switch_service.
+// Spike Android: no child webviews on mobile (see
+// create_service_webview).
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn open_link_popup(
+    _app: tauri::AppHandle,
+    _state: State<'_, AppState>,
+    _url: String,
+) -> Result<(), String> {
+    Err("Popup tautan belum didukung di Android (spike).".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 async fn open_link_popup(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     url: String,
 ) -> Result<(), String> {
-    // Spike Android: no child webviews on mobile (see
-    // create_service_webview).
-    #[cfg(target_os = "android")]
-    {
-        let _ = (app, state, url);
-        return Err("Popup tautan belum didukung di Android (spike).".to_string());
-    }
     if !valid_url(&url) {
         return Err("invalid url".into());
     }
@@ -2517,6 +2562,7 @@ fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
         state
             .popup_close_deferred
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(target_os = "android"))]
         if let Some(wv) = app.get_webview(POPUP_LABEL) {
             let _ = wv.hide();
         }
@@ -2525,6 +2571,7 @@ fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
         }
         return;
     }
+    #[cfg(not(target_os = "android"))]
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
         let _ = wv.close();
     }
@@ -2584,6 +2631,8 @@ async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: St
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
     let label = label_for(&id);
+    // Spike Android: `close` tidak ada di Webview mobile.
+    #[cfg(not(target_os = "android"))]
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }
@@ -2682,6 +2731,8 @@ async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: St
     // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
     let _lifecycle = state.lifecycle.lock().unwrap();
     let label = label_for(&id);
+    // Spike Android: `close` tidak ada di Webview mobile.
+    #[cfg(not(target_os = "android"))]
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }
@@ -2979,6 +3030,13 @@ fn left_button_down() -> bool {
 /// the cursor crossed a native webview, which is most of the
 /// drag. The 120 s cap is a safety net for a session whose
 /// window vanished mid-drag.
+// Spike Android: tidak ada split view / drag di mobile (tidak ada
+// `cursor_position` di Window mobile).
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn split_drag_start(_app: tauri::AppHandle, _state: State<'_, AppState>) {}
+
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
     if state
@@ -4230,11 +4288,16 @@ pub fn run() {
             }
             if let WindowEvent::Resized(_) = event {
                 let app = window.app_handle();
+                // Spike Android: `set_position`/`set_size` tidak ada di
+                // Webview mobile (webview UI mengisi jendela sendiri).
+                #[cfg(not(target_os = "android"))]
                 let (ui_pos, ui_size) = full_bounds(window);
+                #[cfg(not(target_os = "android"))]
                 if let Some(wv) = app.get_webview(UI_LABEL) {
                     let _ = wv.set_position(ui_pos);
                     let _ = wv.set_size(ui_size);
                 }
+                #[cfg(not(target_os = "android"))]
                 if let Some(wv) = app.get_webview(POPUP_LABEL) {
                     let (ppos, psize) = popup_bounds(window);
                     let _ = wv.set_position(ppos);
