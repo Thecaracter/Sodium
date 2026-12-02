@@ -496,7 +496,31 @@
     <div class="pickerHead">
       <h2 id="updateTitle">Update tersedia</h2>
     </div>
-    <div id="updateBody" class="updateBody"></div>
+    <div class="updateScroll">
+      <div id="updateBody" class="updateBody"></div>
+      <div class="updatePicker">
+        <label class="mgSetItem"><span>Sumber</span>
+          <select id="updateSourceSel" aria-label="Sumber pembaruan">
+            <option value="upstream">Pusat — aindranto (Beta)</option>
+            <option value="fork">Fork — Thecaracter</option>
+          </select>
+        </label>
+        <label class="mgSetItem"><span>Channel</span>
+          <select id="updateChannelSel" aria-label="Channel pembaruan">
+            <option value="all">Semua versi</option>
+            <option value="stable">Stabil saja</option>
+            <option value="beta">Beta saja</option>
+          </select>
+        </label>
+        <p class="setHelp">Pilih dari branch mana versi dipasang. "Pusat" memakai rilis Beta upstream; "Fork" memakai rilis fork Thecaracter.</p>
+      </div>
+      <div id="updateList" class="updateList"></div>
+      <div id="updateRollback" class="updateRollback" hidden>
+        <div class="setLabel">Kembali ke versi sebelumnya</div>
+        <p class="setHelp">Memasang installer lama di atas versi sekarang. Data dan pengaturan tersimpan di folder data aplikasi (terpisah dari folder instalasi), jadi tetap aman. Sesudah rollback, cek update akan menawarkan versi baru lagi — itu wajar.</p>
+        <div id="updateRollbackList" class="updateList"></div>
+      </div>
+    </div>
     <div class="pickerFoot">
       <button id="updateBrowser" class="btnGhost">Buka di browser</button>
       <button id="updateLater" class="btnGhost">Nanti saja</button>

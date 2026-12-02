@@ -71,7 +71,7 @@ const store = {
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.agent.enabled", "sodium.agent.tgChatId", "sodium.agent.apiBase", "sodium.agent.model", "sodium.agent.allowedServices", "sodium.agent.pollEnabled"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.updateSource", "sodium.updateChannel", "sodium.lastVersion", "sodium.prevVersion", "sodium.prevInstaller", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.agent.enabled", "sodium.agent.tgChatId", "sodium.agent.apiBase", "sodium.agent.model", "sodium.agent.allowedServices", "sodium.agent.pollEnabled"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -3825,9 +3825,20 @@ el("permSave").addEventListener("click", async () => {
 // is compared with the running version. The installer downloads
 // inside Sodium (the UI webview has the same download handler as
 // the service webviews); once it lands, the panel offers to run it.
+//
+// The update panel also lets the user pick WHICH version to
+// install: source (Pusat/upstream Beta or Fork) and channel
+// (Semua/Stabil/Beta), plus a rollback section that re-runs an
+// installer already in the download history.
 let appVer = "";
 let updateAssetUrl = "";
 let pendingLatest = "";
+// The fetched release list (newest first) for the chosen source,
+// so the picker re-renders without re-fetching on every channel
+// change. Empty until the first successful check.
+let updateReleases = [];
+let updateListError = false;
+
 function refreshUpdateButtons() {
   const ready = !!installerPath;
   el("updateInstall").hidden = !ready;
@@ -3851,12 +3862,57 @@ function versionNewer(latest, current) {
   return false;
 }
 
+// Update sources, ported from the fork main build: the beta build
+// defaults to Pusat (upstream Beta releases live there); Fork
+// points at the Thecaracter fork's releases.
+const UPDATE_SOURCES = {
+  upstream: "https://api.github.com/repos/aindranto/Sodium/releases?per_page=30",
+  fork: "https://api.github.com/repos/Thecaracter/Sodium/releases?per_page=30",
+};
+function getUpdateSource() {
+  return localStorage.getItem("sodium.updateSource") === "fork" ? "fork" : "upstream";
+}
+function getUpdateChannel() {
+  const c = localStorage.getItem("sodium.updateChannel");
+  return c === "stable" || c === "beta" ? c : "all";
+}
+// A release's channel, from its tag: "-beta" means Beta, the rest
+// is Stabil. (Fork tags like "v0.17.0-ai-agent" carry no -beta,
+// so they read as Stabil.)
+function releaseChannel(rel) {
+  return /-beta/i.test(String(rel.tag_name || "")) ? "beta" : "stable";
+}
+// Base version of a tag ("v0.17.0-beta.1" -> "0.17.0"), for the
+// "versi saat ini" mark and the newer/older compare.
+function releaseBaseVersion(rel) {
+  return String(rel.tag_name || "").replace(/^v/, "").split("-")[0];
+}
+// The installer asset for a release: the setup.exe first, like
+// the old panel did, otherwise the first asset.
+function releaseAsset(rel) {
+  const assets = rel.assets || [];
+  return assets.find(a => /setup\.exe$/i.test(a.name)) || assets[0] || null;
+}
+function channelMatches(rel) {
+  const ch = getUpdateChannel();
+  return ch === "all" || releaseChannel(rel) === ch;
+}
+// The newest release in the fetched list that matches the channel
+// and is newer than the running version — the one the dot and the
+// panel header offer. (For the default source + channel this is
+// exactly the old behaviour: the newest -beta prerelease.)
+function pickUpdateCandidate() {
+  for (const rel of updateReleases) {
+    if (!rel || !rel.tag_name) continue;
+    if (!channelMatches(rel)) continue;
+    if (versionNewer(releaseBaseVersion(rel), appVer)) return rel;
+  }
+  return null;
+}
+
 async function checkUpdate(manual) {
   try {
-    // Beta releases live in the main Sodium repo as prereleases
-    // from the beta branch; /releases/latest there is the standard
-    // app, so scan the release list for the newest -beta prerelease.
-    const res = await fetch("https://api.github.com/repos/aindranto/Sodium/releases?per_page=30", {
+    const res = await fetch(UPDATE_SOURCES[getUpdateSource()], {
       headers: { "Accept": "application/vnd.github+json" },
     });
     if (!res.ok) throw new Error("http " + res.status);
@@ -3865,22 +3921,23 @@ async function checkUpdate(manual) {
     // A failed check (offline at startup, say) must not burn the
     // day's slot the way the pre-v0.8.0 code did.
     localStorage.setItem("sodium.lastUpdateCheck", new Date().toDateString()); scheduleConfigSave();
-    const rel = (Array.isArray(list) ? list : []).find(r => r && r.prerelease && /-beta/.test(r.tag_name || ""));
+    updateReleases = Array.isArray(list) ? list : [];
+    updateListError = false;
+    const rel = pickUpdateCandidate();
     if (!rel) {
       pendingLatest = "";
       refreshUpdateDot();
-      if (manual) showToast("Sodium Beta sudah versi terbaru (v" + appVer + ").");
+      el("updateTitle").textContent = "Sodium Beta v" + appVer;
+      el("updateBody").textContent = "Sudah versi terbaru. Pilih versi lain dari daftar di bawah, atau kembali ke versi sebelumnya.";
+      renderUpdatePicker();
+      // A manual check opens the panel either way now: the user
+      // asked to pick a version, not just to hear "up to date".
+      if (manual) openPanel(updatePanel);
       return;
     }
-    const latest = String(rel.tag_name || "").replace(/^v/, "");
+    const latest = releaseBaseVersion(rel);
     if (!latest || !appVer) throw new Error("no version");
-    if (!versionNewer(latest, appVer)) {
-      pendingLatest = "";
-      refreshUpdateDot();
-      if (manual) showToast("Sodium Beta sudah versi terbaru (v" + appVer + ").");
-      return;
-    }
-    const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name)) || (rel.assets || [])[0];
+    const asset = releaseAsset(rel);
     updateAssetUrl = asset ? asset.browser_download_url : rel.html_url;
     pendingLatest = latest;
     // An installer for this exact version may already sit in the
@@ -3893,11 +3950,17 @@ async function checkUpdate(manual) {
     refreshUpdateDot();
     el("updateTitle").textContent = "Sodium Beta v" + latest + " tersedia";
     el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
+    renderUpdatePicker();
     // Automatic checks only light the dot; the panel opens from the
     // button (or a manual check), never by popping up on its own.
     if (manual) openPanel(updatePanel);
   } catch {
-    if (manual) showToast("Gagal memeriksa update — periksa koneksi internet.");
+    updateListError = true;
+    renderUpdatePicker();
+    if (manual) {
+      showToast("Gagal memeriksa update — periksa koneksi internet.");
+      openPanel(updatePanel);
+    }
   }
 }
 
@@ -3909,8 +3972,245 @@ function scheduleAutoUpdateChecks() {
   setInterval(() => checkUpdate(false), 6 * 60 * 60 * 1000);
 }
 
+// Remember the previous version so the update panel can offer a
+// rollback: the first run on a new version stores the old one
+// (plus its installer from the download history, if any). The
+// memory only starts with this build — the first upgrade after
+// installing it has no remembered previous version yet, but
+// installers already in the download history still show up.
+function trackAppVersion(v) {
+  if (!v) return;
+  const last = localStorage.getItem("sodium.lastVersion") || "";
+  if (last && last !== v) {
+    localStorage.setItem("sodium.prevVersion", last);
+    const d = downloads.find(x => x.source === "sodium-update" && x.name.includes(last));
+    localStorage.setItem("sodium.prevInstaller", d && d.path ? String(d.path) : "");
+  }
+  localStorage.setItem("sodium.lastVersion", v);
+  scheduleConfigSave();
+}
+
+function downloadUpdateAsset(url) {
+  if (!url) return;
+  // Anchor navigation to the asset: GitHub serves it as an
+  // attachment, so the UI webview's download handler takes over
+  // (Save As dialog, progress pill, history) instead of navigating.
+  const a = document.createElement("a");
+  a.href = url;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  closePanels();
+}
+
+function fmtReleaseDate(iso) {
+  try {
+    const d = new Date(iso);
+    if (isNaN(d)) return "";
+    return d.toLocaleDateString("id-ID", { day: "numeric", month: "short", year: "numeric" });
+  } catch { return ""; }
+}
+function shortNotes(body) {
+  const t = String(body || "").trim().replace(/\s+/g, " ");
+  if (!t) return "Catatan rilis tidak tersedia.";
+  return t.length > 140 ? t.slice(0, 140).trimEnd() + "…" : t;
+}
+
+// One release row in the picker: version + channel badge + date +
+// short notes + a per-row install button. The installed base
+// version is marked and cannot be "installed" again.
+function updateRowEl(rel) {
+  const row = document.createElement("div");
+  row.className = "updateRow";
+  const ver = releaseBaseVersion(rel);
+  const isCurrent = !!appVer && ver === appVer;
+  const title = document.createElement("div");
+  title.className = "updateRowTitle";
+  const v = document.createElement("strong");
+  v.textContent = "v" + ver;
+  title.appendChild(v);
+  const b = document.createElement("span");
+  b.className = "updateBadge";
+  b.textContent = releaseChannel(rel) === "beta" ? "Beta" : "Stabil";
+  title.appendChild(b);
+  if (isCurrent) {
+    const cur = document.createElement("span");
+    cur.className = "updateCurrent";
+    cur.textContent = "versi saat ini";
+    title.appendChild(cur);
+  }
+  const date = fmtReleaseDate(rel.published_at);
+  if (date) {
+    const d = document.createElement("span");
+    d.className = "updateDate";
+    d.textContent = date;
+    title.appendChild(d);
+  }
+  const n = document.createElement("div");
+  n.className = "updateNotes";
+  n.textContent = shortNotes(rel.body);
+  const btn = document.createElement("button");
+  btn.className = "btnPrimary";
+  if (isCurrent) {
+    btn.disabled = true;
+    btn.textContent = "Terpasang";
+  } else {
+    btn.textContent = "Pasang versi ini";
+  }
+  btn.addEventListener("click", () => installPickedRelease(rel));
+  row.appendChild(title);
+  row.appendChild(n);
+  row.appendChild(btn);
+  return row;
+}
+
+// Install the release picked from the list, reusing the panel's
+// own flow: point the pending update at it, then download the
+// installer (or run it right away when it is already on disk).
+// Picking an older version is a rollback: it asks first.
+function installPickedRelease(rel) {
+  const ver = releaseBaseVersion(rel);
+  const asset = releaseAsset(rel);
+  const url = asset ? asset.browser_download_url : rel.html_url;
+  if (!url) return;
+  const local = downloads.find(x => x.source === "sodium-update" && x.name.includes(ver) && /\.exe$/i.test(String(x.path || "")));
+  if (appVer && ver !== appVer && !versionNewer(ver, appVer)) {
+    if (local) confirmRollback({ version: ver, path: String(local.path) });
+    else confirmRollback({ version: ver, url });
+    return;
+  }
+  updateAssetUrl = url;
+  pendingLatest = ver;
+  el("updateTitle").textContent = "Sodium Beta v" + ver + " tersedia";
+  el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
+  if (local) {
+    installerPath = String(local.path);
+    refreshUpdateButtons();
+    invoke("run_installer", { path: installerPath }).catch(() => {
+      showToast("Gagal menjalankan installer — buka dari riwayat unduhan.");
+    });
+    return;
+  }
+  refreshUpdateButtons();
+  refreshUpdateDot();
+  downloadUpdateAsset(url);
+}
+
+// Rollback candidates: the remembered previous version plus every
+// sodium-update installer in the download history, deduplicated
+// by base version, newest first, excluding the running version.
+// Only .exe installers can be run back (run_installer refuses
+// anything else).
+function rollbackCandidates() {
+  const out = [];
+  const seen = new Set();
+  const prevVer = localStorage.getItem("sodium.prevVersion") || "";
+  const prevPath = localStorage.getItem("sodium.prevInstaller") || "";
+  if (prevVer && prevVer !== appVer && /\.exe$/i.test(prevPath)) {
+    out.push({ version: prevVer, path: prevPath, time: 0 });
+    seen.add(prevVer);
+  }
+  for (const d of downloads) {
+    if (d.source !== "sodium-update" || !d.path || !/\.exe$/i.test(String(d.path))) continue;
+    const m = String(d.name || "").match(/(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)/);
+    const ver = m ? m[1] : "";
+    if (!ver || ver === appVer || seen.has(ver)) continue;
+    seen.add(ver);
+    out.push({ version: ver, path: String(d.path), time: d.time || 0 });
+  }
+  out.sort((a, b) => (b.time || 0) - (a.time || 0));
+  return out;
+}
+
+function renderRollbackSection() {
+  const sec = el("updateRollback");
+  const listEl = el("updateRollbackList");
+  if (!sec || !listEl) return;
+  const cands = rollbackCandidates();
+  sec.hidden = cands.length === 0;
+  listEl.replaceChildren();
+  for (const c of cands) {
+    const row = document.createElement("div");
+    row.className = "updateRow";
+    const title = document.createElement("div");
+    title.className = "updateRowTitle";
+    const v = document.createElement("strong");
+    v.textContent = "v" + c.version;
+    title.appendChild(v);
+    const btn = document.createElement("button");
+    btn.className = "btnPrimary";
+    btn.textContent = "Kembali ke versi ini";
+    btn.addEventListener("click", () => confirmRollback(c));
+    row.appendChild(title);
+    row.appendChild(btn);
+    listEl.appendChild(row);
+  }
+}
+
+// Rollback confirmation. With a local installer the confirm runs
+// it; without one the confirm downloads it first and the panel's
+// Jalankan installer runs it once the download lands.
+function confirmRollback(c) {
+  if (c.path) {
+    openConfirm({
+      title: "Kembali ke versi " + c.version + "?",
+      body: "Installer versi " + c.version + " akan dipasang di atas versi sekarang (v" + appVer + "). Data dan pengaturan tersimpan di folder data aplikasi (terpisah dari folder instalasi), jadi tetap aman. Sesudah rollback, cek update akan menawarkan versi baru lagi — itu wajar.",
+      okLabel: "Kembali ke versi ini",
+      onOk: async () => {
+        try {
+          await invoke("run_installer", { path: c.path });
+        } catch {
+          showToast("Gagal menjalankan installer — buka dari riwayat unduhan.");
+        }
+      },
+      returnTo: updatePanel,
+    });
+    return;
+  }
+  openConfirm({
+    title: "Unduh versi " + c.version + "?",
+    body: "Installer versi " + c.version + " belum ada di perangkat ini. Installer akan diunduh dulu; setelah selesai, jalankan dari panel update. Versi sekarang (v" + appVer + ") tetap dipakai sampai installer dijalankan.",
+    okLabel: "Unduh versi ini",
+    onOk: () => {
+      updateAssetUrl = c.url;
+      pendingLatest = c.version;
+      refreshUpdateButtons();
+      refreshUpdateDot();
+      downloadUpdateAsset(c.url);
+    },
+    returnTo: updatePanel,
+  });
+}
+
+function renderUpdatePicker() {
+  const srcSel = el("updateSourceSel");
+  const chSel = el("updateChannelSel");
+  if (srcSel) srcSel.value = getUpdateSource();
+  if (chSel) chSel.value = getUpdateChannel();
+  const listEl = el("updateList");
+  if (!listEl) return;
+  listEl.replaceChildren();
+  const shown = updateReleases.filter(channelMatches).slice(0, 10);
+  if (updateListError && !updateReleases.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "Gagal memuat daftar versi — periksa koneksi internet.";
+    listEl.appendChild(p);
+  } else if (!shown.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = updateReleases.length
+      ? "Tidak ada versi untuk channel ini."
+      : "Belum ada daftar versi — tekan \"Cek pembaruan\".";
+    listEl.appendChild(p);
+  } else {
+    for (const rel of shown) listEl.appendChild(updateRowEl(rel));
+  }
+  renderRollbackSection();
+}
+
 el("updateBtn").addEventListener("click", () => {
-  if (pendingLatest) { openPanel(updatePanel); return; }
+  if (pendingLatest) { renderUpdatePicker(); openPanel(updatePanel); return; }
   checkUpdate(true);
 });
 el("updateLater").addEventListener("click", closePanels);
@@ -3919,16 +4219,7 @@ el("updateBrowser").addEventListener("click", () => {
   closePanels();
 });
 el("updateDownload").addEventListener("click", () => {
-  if (!updateAssetUrl) return;
-  // Anchor navigation to the asset: GitHub serves it as an
-  // attachment, so the UI webview's download handler takes over
-  // (Save As dialog, progress pill, history) instead of navigating.
-  const a = document.createElement("a");
-  a.href = updateAssetUrl;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  closePanels();
+  downloadUpdateAsset(updateAssetUrl);
 });
 el("updateInstall").addEventListener("click", async () => {
   if (!installerPath) return;
@@ -3937,6 +4228,28 @@ el("updateInstall").addEventListener("click", async () => {
   } catch {
     showToast("Gagal menjalankan installer — buka dari riwayat unduhan.");
   }
+});
+el("updateSourceSel").addEventListener("change", () => {
+  const v = el("updateSourceSel").value === "fork" ? "fork" : "upstream";
+  localStorage.setItem("sodium.updateSource", v); scheduleConfigSave();
+  // A pending result belongs to the old source: drop it so the dot
+  // and the panel never offer an installer from the other repo.
+  // (The downloaded file itself stays in the download history.)
+  pendingLatest = "";
+  updateAssetUrl = "";
+  installerPath = "";
+  refreshUpdateDot();
+  refreshUpdateButtons();
+  checkUpdate(false);
+});
+el("updateChannelSel").addEventListener("change", () => {
+  const v = el("updateChannelSel").value;
+  localStorage.setItem("sodium.updateChannel", v === "stable" || v === "beta" ? v : "all"); scheduleConfigSave();
+  // A channel only re-filters the cached list: no re-fetch needed.
+  const rel = pickUpdateCandidate();
+  pendingLatest = rel ? releaseBaseVersion(rel) : "";
+  refreshUpdateDot();
+  renderUpdatePicker();
 });
 
 // YouTube adblock (v0.8.0): a small script maintained in the repo
@@ -4018,7 +4331,7 @@ el("adblockCheckBtn").addEventListener("click", () => checkYtAdblock(true));
 
 // Read the version from the app so it cannot go stale.
 window.__TAURI__.app.getVersion()
-  .then(v => { appVer = v; el("appVersion").textContent = "Sodium Beta v" + v; el("settingsVersion").textContent = "Sodium Beta v" + v; })
+  .then(v => { appVer = v; el("appVersion").textContent = "Sodium Beta v" + v; el("settingsVersion").textContent = "Sodium Beta v" + v; trackAppVersion(v); })
   .catch(() => {});
 
 // Unread badge counts from Rust (page-title watcher in each service

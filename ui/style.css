@@ -566,3 +566,18 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .agentCodeCopy:hover{background:var(--hover);border-color:var(--accent);color:var(--accent)}
 .agentCode{margin:0;padding:8px 10px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--text);user-select:text}
 
+.updateScroll{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;margin-top:12px;padding-right:4px}
+.updatePicker{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.updatePicker .setHelp{margin:0}
+.updateList{display:flex;flex-direction:column;gap:8px;margin-top:12px;max-height:250px;overflow-y:auto;overscroll-behavior:contain;padding-right:4px}
+.updateRow{display:flex;flex-direction:column;gap:6px;padding:10px;border:1px solid var(--border-strong);border-radius:10px}
+.updateRowTitle{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
+.updateRowTitle strong{font-size:13px}
+.updateBadge{font-size:11px;padding:1px 7px;border-radius:999px;background:var(--raised);color:var(--muted)}
+.updateCurrent{font-size:11px;color:var(--muted)}
+.updateDate{font-size:11px;color:var(--muted);margin-left:auto}
+.updateNotes{font-size:12px;line-height:1.5;color:var(--text-2)}
+.updateRow .btnPrimary{align-self:flex-start;padding:6px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
+.updateRow .btnPrimary:disabled{opacity:.45;cursor:default}
+.updateRollback{margin-top:14px;border-top:1px solid var(--border-strong);padding-top:12px}
+.updateRollback .setLabel{font-size:13px;font-weight:600;margin-bottom:4px}
