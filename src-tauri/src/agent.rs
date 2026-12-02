@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -200,10 +200,75 @@ fn save_history_to_disk(app: &AppHandle, history: &[AgentMessage]) {
 }
 
 // ============================================================================
-// Memori agent (fakta pendek, hemat token)
-// Disimpan di agent_memory.json di folder data aplikasi — BUKAN di CFG_KEYS,
-// supaya tidak ikut ter-ekspor bersama konfigurasi.
+// Memori agent semantik (SQLite + embeddings lokal)
+// ----------------------------------------------------------------------------
+// Penyimpanan: SQLite `agent_memory.sqlite` di folder data aplikasi — BUKAN
+// di CFG_KEYS, supaya tidak ikut ter-ekspor bersama konfigurasi.
+// - Tabel `memories`: teks, tags (JSON), importance, created/updated/used,
+//   dan vektor embedding 384-dim sebagai BLOB (NULL kalau belum di-embed).
+// - Tabel FTS5 `memories_fts` (sinkron via trigger) untuk pencarian kata
+//   kunci; kalau build SQLite ini tidak mengaktifkan FTS5, recall jatuh
+//   kembali ke pencocokan substring (lihat `recall_memories`).
+// - Migrasi: kalau `agent_memory.json` lama masih ada dan tabel masih
+//   kosong, isinya diimpor sekali lalu file JSON diganti nama menjadi
+//   `agent_memory.json.migrated`. File JSON tidak lagi ditulis.
+// ----------------------------------------------------------------------------
+// Embedding: fastembed (ONNX Runtime) + all-MiniLM-L6-v2 quantized
+// (`EmbeddingModel::AllMiniLML6V2Q`, ~23 MB, 384-dim). Model diunduh
+// sekali dari Hugging Face saat pertama dipakai ke folder data aplikasi
+// (`agent_embeddings/`, via `with_cache_dir`), lalu dipakai dari cache
+// (tidak pernah diunduh ulang). Integritas file model diperiksa dengan
+// SHA-256 (lihat `verify_embedding_cache`): hash dicatat di sidecar
+// `.sha256` saat unduhan pertama berhasil (integritas unduhan itu
+// sendiri sudah diverifikasi fastembed/hf-hub); kalau hash berubah di
+// kemudian hari, file dihapus dan diunduh ulang saat init berikutnya.
+// - Model bisa diganti: ubah `embed_model()` (mis. ke
+//   `EmbeddingModel::MultilingualE5Small`, intfloat/multilingual-e5-small,
+//   ~113 MB quantized, 384-dim, lebih baik untuk teks Indonesia) —
+//   PERHATIAN: vektor tersimpan itu spesifik-model; ganti model berarti
+//   kolom `embedding` harus dihitung ulang (baris lama di-backfill
+//   otomatis, tapi skor lama dan baru tidak sebanding selama transisi).
+// - Kalau model tidak bisa dimuat (mis. offline saat pertama jalan),
+//   memori tetap bekerja: recall hanya memakai FTS5 dan embedding diisi
+//   belakangan (backfill) begitu model tersedia.
 // ============================================================================
+
+/// Model embedding default. Ganti satu fungsi ini untuk ganti model
+/// (lihat catatan di atas; MultilingualE5Small juga 384-dim).
+fn embed_model() -> fastembed::EmbeddingModel {
+    fastembed::EmbeddingModel::AllMiniLML6V2Q
+}
+
+/// Dimensi vektor model di atas.
+const EMBED_DIM: usize = 384;
+/// Ambang cosine similarity minimum supaya memori lolos hanya dari
+/// kemiripan makna (tanpa cocok kata kunci).
+const MIN_COSINE: f32 = 0.35;
+/// Bobot skor gabungan (FTS5 + vektor) saat recall.
+const W_FTS: f32 = 0.5;
+const W_VEC: f32 = 0.5;
+/// Bonus importance (1..=3) pada skor gabungan.
+const W_IMPORTANCE: f32 = 0.05;
+/// Berapa memori tanpa embedding yang di-backfill per panggilan recall.
+const BACKFILL_BATCH: usize = 20;
+
+/// Embedder dipakai ulang selama proses berjalan (sekali init, lalu cache).
+static EMBEDDER: OnceLock<Mutex<Option<Arc<Mutex<fastembed::TextEmbedding>>>>> =
+    OnceLock::new();
+
+fn memory_db_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("agent_memory.sqlite"))
+}
+
+fn embedding_cache_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("agent_embeddings"))
+}
 
 fn memory_file_path(app: &AppHandle) -> Option<std::path::PathBuf> {
     app.path()
@@ -212,26 +277,116 @@ fn memory_file_path(app: &AppHandle) -> Option<std::path::PathBuf> {
         .map(|d| d.join("agent_memory.json"))
 }
 
-fn load_memories(app: &AppHandle) -> Vec<AgentMemory> {
-    memory_file_path(app)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+struct MemoryDb {
+    conn: rusqlite::Connection,
+    fts_ok: bool,
 }
 
-fn save_memories(app: &AppHandle, memories: &[AgentMemory]) {
-    let Some(path) = memory_file_path(app) else {
-        return;
+fn open_memory_db(app: &AppHandle) -> Result<MemoryDb, String> {
+    let Some(path) = memory_db_path(app) else {
+        return Err("Folder data aplikasi tidak tersedia.".to_string());
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string(memories) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    let conn = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS memories (
+            id TEXT PRIMARY KEY,
+            text TEXT NOT NULL,
+            tags TEXT NOT NULL,
+            importance INTEGER NOT NULL DEFAULT 2,
+            created INTEGER NOT NULL,
+            updated INTEGER NOT NULL,
+            used INTEGER NOT NULL DEFAULT 0,
+            embedding BLOB
+        );",
+    )
+    .map_err(|e| e.to_string())?;
+    // FTS5: kalau build SQLite ini tidak mengaktifkannya, lanjut tanpa FTS
+    // (recall memakai fallback substring).
+    let fts_ok = conn
+        .execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, tags, content='memories', content_rowid='rowid');
+             CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+               INSERT INTO memories_fts(rowid, text, tags) VALUES (new.rowid, new.text, new.tags);
+             END;
+             CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+               INSERT INTO memories_fts(memories_fts, rowid, text, tags) VALUES ('delete', old.rowid, old.text, old.tags);
+             END;
+             CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+               INSERT INTO memories_fts(memories_fts, rowid, text, tags) VALUES ('delete', old.rowid, old.text, old.tags);
+               INSERT INTO memories_fts(rowid, text, tags) VALUES (new.rowid, new.text, new.tags);
+             END;",
+        )
+        .is_ok();
+    let mut db = MemoryDb { conn, fts_ok };
+    migrate_json_memories(app, &mut db);
+    Ok(db)
+}
+
+/// Impor sekali `agent_memory.json` lama ke SQLite (kalau tabel masih
+/// kosong), lalu ganti nama file JSON supaya tidak diimpor dua kali.
+fn migrate_json_memories(app: &AppHandle, db: &mut MemoryDb) {
+    let count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+        .unwrap_or(0);
+    if count > 0 {
+        return;
     }
+    let Some(path) = memory_file_path(app) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(rows) = serde_json::from_str::<Vec<AgentMemory>>(&text) else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    for m in &rows {
+        let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string());
+        let _ = db.conn.execute(
+            "INSERT OR IGNORE INTO memories (id, text, tags, importance, created, updated, used, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+            rusqlite::params![m.id, m.text, tags, m.importance, m.created, m.updated, m.used],
+        );
+    }
+    let _ = std::fs::rename(&path, path.with_extension("json.migrated"));
+}
+
+/// Muat semua memori beserta vektornya (maks 200 baris, murah).
+fn db_all_memories(db: &MemoryDb) -> Vec<(i64, AgentMemory, Option<Vec<f32>>)> {
+    let mut stmt = match db.conn.prepare(
+        "SELECT rowid, id, text, tags, importance, created, updated, used, embedding FROM memories",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let rows = match stmt.query_map([], |r| {
+        let tags_json: String = r.get(3)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        let emb: Option<Vec<u8>> = r.get(8)?;
+        Ok((
+            r.get::<_, i64>(0)?,
+            AgentMemory {
+                id: r.get(1)?,
+                text: r.get(2)?,
+                tags,
+                importance: r.get(4)?,
+                created: r.get(5)?,
+                updated: r.get(6)?,
+                used: r.get(7)?,
+            },
+            emb.and_then(|b| blob_to_vec(&b)),
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return Vec::new(),
+    };
+    rows.flatten().collect()
 }
 
 /// Tolak penyimpanan secret ke memori. Token/API key tetap hanya
@@ -254,48 +409,291 @@ fn memory_words(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// Cari memori yang relevan dengan query (cocok kata kunci di tag/teks).
-/// Mengembalikan maks `limit` memori; tiap yang terambil dihitung
-/// pemakaiannya (`used`) supaya yang sering dipakai lebih awet.
-fn recall_memories(app: &AppHandle, query: &str, limit: usize) -> Vec<AgentMemory> {
-    let mut all = load_memories(app);
-    if all.is_empty() {
-        return Vec::new();
+/// Cari file model ONNX terkuantisasi di bawah cache dir (layout hf-hub).
+fn find_model_onnx(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p
+                .file_name()
+                .map(|n| n == "model_quantized.onnx")
+                .unwrap_or(false)
+            {
+                return Some(p);
+            }
+        }
     }
+    None
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn sha256_hex(path: &std::path::Path) -> Option<String> {
+    use sha2::Digest;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        use std::io::Read;
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(hex_encode(&h.finalize()))
+}
+
+/// Periksa integritas file model yang sudah terunduh.
+/// - Tidak ada file model -> Ok (fastembed akan mengunduh).
+/// - Ada file + sidecar cocok -> Ok.
+/// - Ada file tanpa sidecar -> tulis sidecar (pin hash unduhan pertama;
+///   integritas unduhan itu sendiri sudah diverifikasi fastembed/hf-hub).
+/// - Ada file + sidecar tidak cocok -> hapus file (diunduh ulang saat init).
+fn verify_embedding_cache(dir: &std::path::Path) -> Result<(), String> {
+    let Some(model) = find_model_onnx(dir) else {
+        return Ok(());
+    };
+    let sidecar = dir.join("model_quantized.onnx.sha256");
+    let Some(hash) = sha256_hex(&model) else {
+        return Ok(());
+    };
+    match std::fs::read_to_string(&sidecar) {
+        Ok(pinned) if pinned.trim() == hash => Ok(()),
+        Ok(_) => {
+            let _ = std::fs::remove_file(&model);
+            Ok(())
+        }
+        Err(_) => {
+            let _ = std::fs::write(&sidecar, &hash);
+            Ok(())
+        }
+    }
+}
+
+/// Muat embedder (diunduh sekali dari Hugging Face saat pertama dipakai,
+/// lalu dari cache). Mengembalikan None kalau model tidak bisa dimuat
+/// (mis. offline) — pemanggil harus lanjut tanpa vektor, bukan gagal.
+fn get_embedder(
+    app: &AppHandle,
+) -> Option<Arc<Mutex<fastembed::TextEmbedding>>> {
+    let cell = EMBEDDER.get_or_init(|| Mutex::new(None));
+    let mut slot = match cell.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(m) = slot.as_ref() {
+        return Some(m.clone());
+    }
+    let dir = embedding_cache_dir(app)?;
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = verify_embedding_cache(&dir);
+    let model = fastembed::TextEmbedding::try_new(
+        fastembed::InitOptions::new(embed_model())
+            .with_cache_dir(dir.clone())
+            .with_show_download_progress(true),
+    )
+    .ok()?;
+    // Catat hash model yang baru terunduh (atau yang sudah ada).
+    let _ = verify_embedding_cache(&dir);
+    let arc = Arc::new(Mutex::new(model));
+    *slot = Some(arc.clone());
+    Some(arc)
+}
+
+fn vec_to_blob(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for f in v {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+fn blob_to_vec(b: &[u8]) -> Option<Vec<f32>> {
+    if b.len() != EMBED_DIM * 4 || b.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let (mut dot, mut na, mut nb) = (0f32, 0f32, 0f32);
+    for i in 0..a.len() {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = (na * nb).sqrt();
+    if denom == 0.0 {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
+/// Embed beberapa teks sebagai `passage:` (dokumen). None kalau gagal.
+fn embed_texts(
+    model: &Mutex<fastembed::TextEmbedding>,
+    texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
+    let docs: Vec<String> = texts.iter().map(|t| format!("passage: {t}")).collect();
+    let guard = model.lock().ok()?;
+    guard.embed(docs, None).ok()
+}
+
+/// Embed satu query sebagai `query:`. None kalau gagal.
+fn embed_query(model: &Mutex<fastembed::TextEmbedding>, query: &str) -> Option<Vec<f32>> {
+    let guard = model.lock().ok()?;
+    guard
+        .embed(vec![format!("query: {query}")], None)
+        .ok()
+        .and_then(|mut v| v.into_iter().next())
+}
+
+/// Isi embedding untuk memori yang masih NULL (maks 20 per panggilan).
+fn backfill_embeddings(db: &MemoryDb, model: &Mutex<fastembed::TextEmbedding>) {
+    let mut stmt = match db.conn.prepare(
+        "SELECT id, text FROM memories WHERE embedding IS NULL LIMIT ?1",
+    ) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let rows: Vec<(String, String)> = match stmt.query_map(
+        rusqlite::params![BACKFILL_BATCH as i64],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    ) {
+        Ok(rows) => rows.flatten().collect(),
+        Err(_) => return,
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let texts: Vec<String> = rows.iter().map(|(_, t)| t.clone()).collect();
+    let Some(vecs) = embed_texts(model, &texts) else {
+        return;
+    };
+    for ((id, _), v) in rows.iter().zip(vecs.iter()) {
+        let _ = db.conn.execute(
+            "UPDATE memories SET embedding = ?1 WHERE id = ?2",
+            rusqlite::params![vec_to_blob(v), id],
+        );
+    }
+}
+
+/// Rowid memori yang cocok FTS5 (kata kunci). Set kosong kalau FTS
+/// tidak tersedia atau tidak ada kata kunci.
+fn fts_match_rowids(db: &MemoryDb, query: &str) -> HashSet<i64> {
+    if !db.fts_ok {
+        return HashSet::new();
+    }
+    let words = memory_words(query);
+    if words.is_empty() {
+        return HashSet::new();
+    }
+    // MATCH 'w1 OR w2' — tiap kata dikutip supaya karakter khusus aman.
+    let match_q: String = words
+        .iter()
+        .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut stmt = match db
+        .conn
+        .prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?1")
+    {
+        Ok(s) => s,
+        Err(_) => return HashSet::new(),
+    };
+    let rows = match stmt.query_map(rusqlite::params![match_q], |r| r.get::<_, i64>(0)) {
+        Ok(rows) => rows,
+        Err(_) => return HashSet::new(),
+    };
+    rows.flatten().collect()
+}
+
+/// Cari memori yang relevan dengan query secara hybrid: FTS5 (kata kunci)
+/// + cosine similarity vektor embedding (makna). Mengembalikan maks
+/// `limit` memori; tiap yang terambil dihitung pemakaiannya (`used`)
+/// supaya yang sering dipakai lebih awet.
+fn recall_memories(app: &AppHandle, query: &str, limit: usize) -> Vec<AgentMemory> {
+    let Ok(db) = open_memory_db(app) else {
+        return Vec::new();
+    };
     let qwords = memory_words(query);
     if qwords.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(i64, AgentMemory)> = all
-        .iter()
-        .map(|m| {
-            let mut score: i64 = 0;
+    // Backfill embedding dulu supaya skor vektor memakai data terbaru.
+    let embedder = get_embedder(app);
+    if let Some(model) = &embedder {
+        backfill_embeddings(&db, model);
+    }
+    let all = db_all_memories(&db);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let qvec: Option<Vec<f32>> = embedder
+        .as_ref()
+        .and_then(|m| embed_query(m, query));
+    let fts_hits = fts_match_rowids(&db, query);
+    let mut scored: Vec<(f32, AgentMemory)> = Vec::new();
+    for (rowid, m, emb) in &all {
+        let fts_hit = if db.fts_ok {
+            fts_hits.contains(rowid)
+        } else {
+            // Fallback tanpa FTS5: cocok substring seperti implementasi lama.
             let text_l = m.text.to_lowercase();
             let tags_l: Vec<String> = m.tags.iter().map(|t| t.to_lowercase()).collect();
-            for w in &qwords {
-                if tags_l.iter().any(|t| t == w) {
-                    score += 3;
-                } else if tags_l.iter().any(|t| t.contains(w.as_str())) {
-                    score += 1;
-                }
-                if text_l.contains(w.as_str()) {
-                    score += 1;
-                }
-            }
-            (score + m.importance as i64, m.clone())
-        })
-        .filter(|(s, _)| *s > 3)
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.updated.cmp(&a.1.updated)));
+            qwords.iter().any(|w| {
+                text_l.contains(w.as_str())
+                    || tags_l.iter().any(|t| t.contains(w.as_str()))
+            })
+        };
+        let vec_score = match (&qvec, emb) {
+            (Some(q), Some(e)) => cosine(q, e).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        if !fts_hit && vec_score < MIN_COSINE {
+            continue;
+        }
+        let score = W_FTS * if fts_hit { 1.0 } else { 0.0 }
+            + W_VEC * vec_score
+            + W_IMPORTANCE * m.importance as f32;
+        scored.push((score, m.clone()));
+    }
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.1.updated.cmp(&a.1.updated))
+    });
     let top: Vec<AgentMemory> = scored.into_iter().take(limit).map(|(_, m)| m).collect();
     if !top.is_empty() {
-        let ids: HashSet<&str> = top.iter().map(|m| m.id.as_str()).collect();
-        for m in all.iter_mut() {
-            if ids.contains(m.id.as_str()) {
-                m.used += 1;
-            }
+        for m in &top {
+            let _ = db.conn.execute(
+                "UPDATE memories SET used = used + 1 WHERE id = ?1",
+                rusqlite::params![m.id],
+            );
         }
-        save_memories(app, &all);
     }
     top
 }
@@ -1308,7 +1706,7 @@ fn agent_tools_schema() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "recall_memories",
-                "description": "Cari memori tersimpan berdasarkan kata kunci (maks 5).",
+                "description": "Cari memori tersimpan berdasarkan kata kunci dan kemiripan makna (maks 5).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2004,34 +2402,49 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
                 .and_then(|v| v.as_u64())
                 .unwrap_or(2)
                 .clamp(1, 3) as u8;
-            let mut all = load_memories(app);
-            if all.iter().any(|m| m.text == text) {
+            let Ok(db) = open_memory_db(app) else {
+                return "ERROR: Gagal membuka database memori.".to_string();
+            };
+            let all = db_all_memories(&db);
+            if all.iter().any(|(_, m, _)| m.text == text) {
                 return "Sudah tersimpan sebelumnya.".to_string();
             }
             let id = format!("mem-{}-{}", now_ms(), all.len());
-            all.push(AgentMemory {
-                id: id.clone(),
-                text,
-                tags,
-                importance,
-                created: now_ms(),
-                updated: now_ms(),
-                used: 0,
-            });
-            while all.len() > MAX_MEMORIES {
-                // Buang yang paling tidak penting / jarang dipakai / paling lama.
-                if let Some((idx, _)) = all
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, m)| (m.importance, m.used, m.updated))
-                {
-                    all.remove(idx);
-                } else {
-                    break;
-                }
+            // Embed saat menyimpan (kalau model belum tersedia — mis. offline
+            // saat pertama jalan — vektor diisi belakangan via backfill).
+            let embedding: Option<Vec<u8>> = get_embedder(app)
+                .and_then(|m| embed_texts(&m, std::slice::from_ref(&text)))
+                .and_then(|mut v| v.into_iter().next())
+                .map(|v| vec_to_blob(&v));
+            let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+            let now = now_ms();
+            if db
+                .conn
+                .execute(
+                    "INSERT INTO memories (id, text, tags, importance, created, updated, used, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                    rusqlite::params![id, text, tags_json, importance, now, now, embedding],
+                )
+                .is_err()
+            {
+                return "ERROR: Gagal menyimpan memori.".to_string();
             }
-            save_memories(app, &all);
-            format!("Tersimpan ({}). Total memori: {}.", id, all.len())
+            // Eviksi kalau melebihi batas (paling tidak penting / jarang
+            // dipakai / paling lama).
+            let count: i64 = db
+                .conn
+                .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+                .unwrap_or(0);
+            if count > MAX_MEMORIES as i64 {
+                let _ = db.conn.execute(
+                    "DELETE FROM memories WHERE id = (SELECT id FROM memories ORDER BY importance ASC, used ASC, updated ASC LIMIT 1)",
+                    [],
+                );
+            }
+            let total: i64 = db
+                .conn
+                .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+                .unwrap_or(0);
+            format!("Tersimpan ({}). Total memori: {}.", id, total)
         }
         "recall_memories" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -2055,13 +2468,16 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
         }
         "forget_memory" => {
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let mut all = load_memories(app);
-            let before = all.len();
-            all.retain(|m| m.id != id);
-            if all.len() == before {
+            let Ok(db) = open_memory_db(app) else {
+                return "ERROR: Gagal membuka database memori.".to_string();
+            };
+            let changed = db
+                .conn
+                .execute("DELETE FROM memories WHERE id = ?1", rusqlite::params![id])
+                .unwrap_or(0);
+            if changed == 0 {
                 return "ERROR: id memori tidak ditemukan.".to_string();
             }
-            save_memories(app, &all);
             "Memori dihapus.".to_string()
         }
         "read_csv" => {
