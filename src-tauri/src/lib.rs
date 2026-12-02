@@ -22,7 +22,12 @@ const LINKBAR_H: f64 = 40.0;
 const POPUP_LABEL: &str = "link-popup";
 
 /// Label of the webview that renders Sodium's own UI inside the main window.
+/// On Android the UI *is* the main window's webview (Tauri mobile has no
+/// child webviews), so its label is "main".
+#[cfg(not(target_os = "android"))]
 const UI_LABEL: &str = "ui";
+#[cfg(target_os = "android")]
+const UI_LABEL: &str = "main";
 
 /// Width of the divider strip between the two panes in split
 /// view (v0.9.0). The strip is rendered by Sodium's own UI in the
@@ -720,11 +725,26 @@ fn make_download_handler(
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or_else(|| "sodium-download".to_string());
                 let start_dir = download_dir.lock().unwrap().clone();
-                let mut dialog = rfd::FileDialog::new().set_file_name(&suggested);
-                if !start_dir.as_os_str().is_empty() {
-                    dialog = dialog.set_directory(&start_dir);
-                }
-                match dialog.save_file() {
+                // Spike Android: no native Save As dialog on mobile —
+                // save straight to the download dir (or temp dir).
+                #[cfg(not(target_os = "android"))]
+                let picked = {
+                    let mut dialog = rfd::FileDialog::new().set_file_name(&suggested);
+                    if !start_dir.as_os_str().is_empty() {
+                        dialog = dialog.set_directory(&start_dir);
+                    }
+                    dialog.save_file()
+                };
+                #[cfg(target_os = "android")]
+                let picked = {
+                    let dir = if start_dir.as_os_str().is_empty() {
+                        std::env::temp_dir()
+                    } else {
+                        start_dir.clone()
+                    };
+                    Some(dir.join(&suggested))
+                };
+                match picked {
                     Some(path) => {
                         if let Some(parent) = path.parent() {
                             *download_dir.lock().unwrap() = parent.to_path_buf();
@@ -766,6 +786,7 @@ fn make_download_handler(
 /// their keys): keydown events inside a service webview never reach
 /// Sodium's own UI, so without this the shortcuts would be dead
 /// exactly while the user is chatting.
+#[cfg(not(target_os = "android"))]
 fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
     let mut list: Vec<Shortcut> = [
@@ -791,6 +812,7 @@ fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     list
 }
 
+#[cfg(not(target_os = "android"))]
 fn shortcut_index(code: tauri_plugin_global_shortcut::Code) -> Option<usize> {
     use tauri_plugin_global_shortcut::Code;
     match code {
@@ -888,6 +910,15 @@ fn create_service_webview(
     id: &str,
     url: &str,
 ) -> Result<(), String> {
+    // Spike Android: Tauri mobile has no child webviews (`add_child`
+    // is desktop-only), so services cannot be opened yet. The app
+    // still compiles, launches and shows its UI; the agent's HTTP
+    // and memory tools work. See the spike PR for next steps.
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, state, window, id, url);
+        return Err("Layanan belum didukung di Android (spike).".to_string());
+    }
     let label = label_for(id);
     // Bump this id's profile generation BEFORE its folder is
     // (re)created (v0.16.3): a profile-delete retry still
@@ -2088,6 +2119,7 @@ fn begin_graceful_shutdown(app: &tauri::AppHandle) {
 /// are handled by the tray icon's on_menu_event regardless of
 /// which menu instance is attached, so replacing the menu
 /// does not disturb the handler.
+#[cfg(not(target_os = "android"))]
 fn make_tray_menu(
     app: &tauri::AppHandle,
     muted: bool,
@@ -2124,6 +2156,7 @@ fn make_tray_menu(
         .build()
 }
 
+#[cfg(not(target_os = "android"))]
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let menu = make_tray_menu(app, false, false)?;
@@ -2383,6 +2416,13 @@ async fn open_link_popup(
     state: State<'_, AppState>,
     url: String,
 ) -> Result<(), String> {
+    // Spike Android: no child webviews on mobile (see
+    // create_service_webview).
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, state, url);
+        return Err("Popup tautan belum didukung di Android (spike).".to_string());
+    }
     if !valid_url(&url) {
         return Err("invalid url".into());
     }
@@ -2754,12 +2794,14 @@ fn set_global_mute(app: tauri::AppHandle, state: State<'_, AppState>, muted: boo
         flipped
     };
     if flipped {
+        #[cfg(not(target_os = "android"))]
         refresh_tray_menu(&app, &state);
     }
 }
 
 /// Rebuild the tray menu from the current mute + lock state
 /// (its two stateful items). Called whenever either flips.
+#[cfg(not(target_os = "android"))]
 fn refresh_tray_menu(app: &tauri::AppHandle, state: &AppState) {
     if let Some(tray) = app.tray_by_id("main-tray") {
         let muted = *state.global_mute.lock().unwrap();
@@ -3463,6 +3505,7 @@ fn lock_setup(
     };
     write_lock_store(&app, Some(&store))?;
     *state.lock_configured.lock().unwrap() = true;
+    #[cfg(not(target_os = "android"))]
     refresh_tray_menu(&app, &state);
     Ok(())
 }
@@ -3514,6 +3557,7 @@ fn lock_disable(
     write_lock_store(&app, None)?;
     *state.lock_configured.lock().unwrap() = false;
     *state.app_locked.lock().unwrap() = false;
+    #[cfg(not(target_os = "android"))]
     refresh_tray_menu(&app, &state);
     Ok(true)
 }
@@ -3744,15 +3788,39 @@ fn spawn_idle_watcher(app: tauri::AppHandle) {
     });
 }
 
+/// Native file dialogs (desktop only). On Android there is no system
+/// file picker wired up yet, so these fail loudly instead of
+/// silently returning "cancelled".
+#[cfg(not(target_os = "android"))]
+fn dialog_save_json(filename: &str) -> Result<Option<std::path::PathBuf>, String> {
+    Ok(rfd::FileDialog::new()
+        .set_file_name(filename)
+        .add_filter("JSON", &["json"])
+        .save_file())
+}
+
+#[cfg(target_os = "android")]
+fn dialog_save_json(_filename: &str) -> Result<Option<std::path::PathBuf>, String> {
+    Err("Pemilih file tidak tersedia di Android.".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn dialog_pick_json() -> Result<Option<std::path::PathBuf>, String> {
+    Ok(rfd::FileDialog::new()
+        .add_filter("JSON", &["json"])
+        .pick_file())
+}
+
+#[cfg(target_os = "android")]
+fn dialog_pick_json() -> Result<Option<std::path::PathBuf>, String> {
+    Err("Pemilih file tidak tersedia di Android.".to_string())
+}
+
 /// Export the settings snapshot to a JSON file the user picks.
 /// Returns false when the dialog was cancelled.
 #[tauri::command]
 fn export_config(data: String) -> Result<bool, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_file_name("sodium-config.json")
-        .add_filter("JSON", &["json"])
-        .save_file()
-    else {
+    let Some(path) = dialog_save_json("sodium-config.json")? else {
         return Ok(false);
     };
     std::fs::write(&path, data).map_err(|e| e.to_string())?;
@@ -3766,10 +3834,7 @@ fn export_config(data: String) -> Result<bool, String> {
 /// contents before anything is applied.
 #[tauri::command]
 fn import_config() -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("JSON", &["json"])
-        .pick_file()
-    else {
+    let Some(path) = dialog_pick_json()? else {
         return Ok(None);
     };
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -3880,38 +3945,42 @@ fn copy_file_to_clipboard(_path: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        // Single instance: a second launch must not fight the first one
-        // over the same WebView2 profile folders (they are locked per
-        // process). Focus the existing window instead. This plugin has
-        // to be registered first.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }))
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, shortcut, event| {
-                    use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
-                    if event.state() == ShortcutState::Pressed {
-                        if shortcut.key == Code::Space && shortcut.mods == Modifiers::ALT {
-                            let _ = app.emit_to(UI_LABEL, "quick-switch", ());
-                        } else if shortcut.key == Code::Comma && shortcut.mods == Modifiers::CONTROL {
-                            let _ = app.emit_to(UI_LABEL, "shortcut-settings", ());
-                        } else if shortcut.key == Code::KeyL
-                            && shortcut.mods == (Modifiers::ALT | Modifiers::SHIFT)
-                        {
-                            let _ = app.emit_to(UI_LABEL, "lock-app", ());
-                        } else if let Some(idx) = shortcut_index(shortcut.key) {
-                            let _ = app.emit_to(UI_LABEL, "shortcut-switch", idx);
-                        }
+    let builder = tauri::Builder::default();
+    // Single instance: a second launch must not fight the first one
+    // over the same WebView2 profile folders (they are locked per
+    // process). Focus the existing window instead. This plugin has
+    // to be registered first. Desktop only: Android has no
+    // single-instance / global shortcuts (spike).
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(
+        tauri_plugin_global_shortcut::Builder::new()
+            .with_handler(|app, shortcut, event| {
+                use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
+                if event.state() == ShortcutState::Pressed {
+                    if shortcut.key == Code::Space && shortcut.mods == Modifiers::ALT {
+                        let _ = app.emit_to(UI_LABEL, "quick-switch", ());
+                    } else if shortcut.key == Code::Comma && shortcut.mods == Modifiers::CONTROL {
+                        let _ = app.emit_to(UI_LABEL, "shortcut-settings", ());
+                    } else if shortcut.key == Code::KeyL
+                        && shortcut.mods == (Modifiers::ALT | Modifiers::SHIFT)
+                    {
+                        let _ = app.emit_to(UI_LABEL, "lock-app", ());
+                    } else if let Some(idx) = shortcut_index(shortcut.key) {
+                        let _ = app.emit_to(UI_LABEL, "shortcut-switch", idx);
                     }
-                })
-                .build(),
-        )
+                }
+            })
+            .build(),
+    );
+    builder
         .manage(AppState {
             max_alive: Mutex::new(1),
             split_ratio: Mutex::new(0.5),
@@ -3925,21 +3994,72 @@ pub fn run() {
             ..Default::default()
         })
         .setup(|app| {
-            // The main window is built here as a plain `tauri::Window`
-            // (tauri.conf.json declares no windows) because only `Window`
-            // supports `add_child`; a config-created window is a
-            // WebviewWindow, which cannot host service webviews.
-            let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
-                .title("Sodium Beta")
-                .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0);
-            if let Some(saved) = load_window_state(app.handle()) {
-                win_builder = win_builder.inner_size(saved.width, saved.height);
-                if let (Some(x), Some(y)) = (saved.x, saved.y) {
-                    win_builder = win_builder.position(x, y);
+            let state = app.state::<AppState>();
+            // Main window + UI webview.
+            // Desktop: a plain `tauri::Window` (tauri.conf.json declares
+            // no windows) because only `Window` supports `add_child`;
+            // a config-created window is a WebviewWindow, which cannot
+            // host service webviews.
+            // Android (spike): Tauri mobile has no child webviews
+            // (`add_child` is desktop-only), so the main window IS the
+            // UI webview (WebviewWindowBuilder, label "main" == UI_LABEL
+            // on Android). Service webviews are not created on Android
+            // yet — see create_service_webview.
+            #[cfg(not(target_os = "android"))]
+            let (window, ui_wv) = {
+                let mut win_builder = tauri::window::WindowBuilder::new(app, "main")
+                    .title("Sodium Beta")
+                    .inner_size(1280.0, 800.0)
+                    .min_inner_size(900.0, 600.0);
+                if let Some(saved) = load_window_state(app.handle()) {
+                    win_builder = win_builder.inner_size(saved.width, saved.height);
+                    if let (Some(x), Some(y)) = (saved.x, saved.y) {
+                        win_builder = win_builder.position(x, y);
+                    }
                 }
-            }
-            let window = win_builder.build()?;
+                let window = win_builder.build()?;
+                let size = window.inner_size()?;
+                // The UI webview gets the download handler too (source
+                // "sodium-update") so update installers download inside
+                // Sodium instead of opening the system browser.
+                let ui_builder = WebviewBuilder::new(UI_LABEL, WebviewUrl::App("index.html".into()))
+                    .on_download(make_download_handler(
+                        app.handle().clone(),
+                        state.download_dir.clone(),
+                        "sodium-update".to_string(),
+                    ));
+                let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
+                // Download observer (v0.14.0) for the UI webview
+                // too — but its downloads are the app's own
+                // update installers (source "sodium-update"),
+                // which keep their separate updater flow: the UI
+                // never shows them in the downloads drawer.
+                attach_download_observer(app.handle(), &ui_wv, "sodium-update");
+                (window, ui_wv)
+            };
+            #[cfg(target_os = "android")]
+            let (window, ui_wv) = {
+                let _main = tauri::webview::WebviewWindowBuilder::new(
+                    app.handle(),
+                    "main",
+                    WebviewUrl::App("index.html".into()),
+                )
+                .on_download(make_download_handler(
+                    app.handle().clone(),
+                    state.download_dir.clone(),
+                    "sodium-update".to_string(),
+                ))
+                .build()?;
+                let window = app
+                    .get_window("main")
+                    .ok_or("jendela utama tidak ditemukan")?;
+                let ui_wv = app
+                    .get_webview(UI_LABEL)
+                    .ok_or("webview UI tidak ditemukan")?;
+                attach_download_observer(app.handle(), &ui_wv, "sodium-update");
+                (window, ui_wv)
+            };
+            #[cfg(not(target_os = "android"))]
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
                 let _ = app
@@ -3947,8 +4067,6 @@ pub fn run() {
                     .global_shortcut()
                     .register_multiple(focus_shortcuts());
             }
-            let size = window.inner_size()?;
-            let state = app.state::<AppState>();
             // The split gate's initial value, so the very first
             // layout decisions and the UI's first query agree.
             *state.gate_ok.lock().unwrap() = compute_split_gate(&window);
@@ -3959,26 +4077,11 @@ pub fn run() {
             if !saved_notifs.is_empty() {
                 *state.page_notifications.lock().unwrap() = saved_notifs;
             }
-            // The UI webview gets the download handler too (source
-            // "sodium-update") so update installers download inside
-            // Sodium instead of opening the system browser.
-            let ui_builder = WebviewBuilder::new(UI_LABEL, WebviewUrl::App("index.html".into()))
-                .on_download(make_download_handler(
-                    app.handle().clone(),
-                    state.download_dir.clone(),
-                    "sodium-update".to_string(),
-                ));
-            let ui_wv = window.add_child(ui_builder, LogicalPosition::new(0.0, 0.0), size)?;
-            // Download observer (v0.14.0) for the UI webview
-            // too — but its downloads are the app's own
-            // update installers (source "sodium-update"),
-            // which keep their separate updater flow: the UI
-            // never shows them in the downloads drawer.
-            attach_download_observer(app.handle(), &ui_wv, "sodium-update");
             *state.main_window.lock().unwrap() = Some(window);
             if let Ok(dir) = app.path().download_dir() {
                 *state.download_dir.lock().unwrap() = dir;
             }
+            #[cfg(not(target_os = "android"))]
             if build_tray(app.handle()).is_ok() {
                 state
                     .tray_ok
@@ -3992,6 +4095,7 @@ pub fn run() {
             // with the real lock state.
             if read_lock_store(app.handle()).is_some() {
                 *state.lock_configured.lock().unwrap() = true;
+                #[cfg(not(target_os = "android"))]
                 refresh_tray_menu(app.handle(), &state);
             }
             spawn_idle_watcher(app.handle().clone());
@@ -4082,37 +4186,46 @@ pub fn run() {
                 return;
             }
             {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                match event {
-                    // Ctrl+1..9, Alt+Space and Ctrl+, belong to Sodium only
-                    // while its window is focused; release them when
-                    // it blurs.
-                    WindowEvent::Focused(true) => {
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .register_multiple(focus_shortcuts());
-                    }
-                    WindowEvent::Focused(false) => {
-                        let _ = window
-                            .app_handle()
-                            .global_shortcut()
-                            .unregister_multiple(focus_shortcuts());
-                    }
-                    WindowEvent::CloseRequested { api, .. } => {
-                        save_window_state(&window.app_handle(), window);
-                        // With a tray icon, closing hides the window:
-                        // services keep running (and notifying) in
-                        // the background. Real exit is the tray
-                        // menu's "Keluar".
-                        let handle = window.app_handle();
-                        let state = handle.state::<AppState>();
-                        if state.tray_ok.load(std::sync::atomic::Ordering::Relaxed) {
-                            api.prevent_close();
-                            let _ = window.hide();
+                // Focus shortcuts only exist on desktop; on Android
+                // closing just saves the window state and closes.
+                #[cfg(not(target_os = "android"))]
+                {
+                    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                    match event {
+                        // Ctrl+1..9, Alt+Space and Ctrl+, belong to Sodium only
+                        // while its window is focused; release them when
+                        // it blurs.
+                        WindowEvent::Focused(true) => {
+                            let _ = window
+                                .app_handle()
+                                .global_shortcut()
+                                .register_multiple(focus_shortcuts());
                         }
+                        WindowEvent::Focused(false) => {
+                            let _ = window
+                                .app_handle()
+                                .global_shortcut()
+                                .unregister_multiple(focus_shortcuts());
+                        }
+                        WindowEvent::CloseRequested { api, .. } => {
+                            save_window_state(&window.app_handle(), window);
+                            // With a tray icon, closing hides the window:
+                            // services keep running (and notifying) in
+                            // the background. Real exit is the tray
+                            // menu's "Keluar".
+                            let handle = window.app_handle();
+                            let state = handle.state::<AppState>();
+                            if state.tray_ok.load(std::sync::atomic::Ordering::Relaxed) {
+                                api.prevent_close();
+                                let _ = window.hide();
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                #[cfg(target_os = "android")]
+                if let WindowEvent::CloseRequested { .. } = event {
+                    save_window_state(&window.app_handle(), window);
                 }
             }
             if let WindowEvent::Resized(_) = event {

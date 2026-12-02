@@ -1,0 +1,38 @@
+name: Android spike (APK debug)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: ['spike/android-port', 'feat/**']
+
+permissions:
+  contents: read
+
+jobs:
+  android-debug-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages (NDK, API 37)
+        run: |
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+      - run: npm install
+      - name: Build Android debug APK (aarch64)
+        run: npx tauri android build --target aarch64
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sodium-android-debug-aarch64
+          path: src-tauri/gen/android/app/build/outputs/apk/**/debug/*.apk
+          if-no-files-found: warn

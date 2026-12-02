@@ -28,9 +28,21 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 fastembed = "4"
 sha2 = "0.10"
+
+# Spike Android (2026-12-02): rfd + kedua plugin ini hanya ada di
+# desktop (tidak ada tray / global shortcut / file picker di Android),
+# jadi jangan compile untuk target android.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
 tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
+
+# Spike Android: HTTP agent di non-Windows. Versi Windows tetap
+# WinHTTP; di Android/macOS/Linux http_request memakai reqwest
+# (rustls = murni Rust, tanpa OpenSSL). default-features=false agar
+# tidak ikut system-proxy/http2 yang tidak perlu di sini.
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 
 # Media bridge (v0.10.0): the WebView2 host-message receiver is
 # attached through the raw CoreWebView2 object behind Tauri's

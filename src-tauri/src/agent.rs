@@ -972,13 +972,52 @@ pub fn http_request(
 
 #[cfg(not(windows))]
 pub fn http_request(
-    _method: &str,
-    _url: &str,
-    _headers: &[(&str, &str)],
-    _body: Option<&[u8]>,
-    _timeout_ms: i32,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout_ms: i32,
 ) -> Result<(u16, Vec<u8>), String> {
-    Err("WinHTTP hanya tersedia di Windows".to_string())
+    // Spike Android: stub lama selalu gagal di sini, sehingga agent
+    // tidak pernah bisa bicara ke AI / Telegram / Sheets di luar
+    // Windows. reqwest (blocking, rustls) dijalankan di thread baru
+    // karena `agent_fetch_models` memanggil ini dari dalam runtime
+    // Tokio, dan reqwest::blocking panik di dalam runtime.
+    let method = method.to_string();
+    let url = url.to_string();
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let body: Option<Vec<u8>> = body.map(|b| b.to_vec());
+    let timeout = std::time::Duration::from_millis(timeout_ms.clamp(0, 300_000) as u64);
+    std::thread::spawn(move || -> Result<(u16, Vec<u8>), String> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut req = match method.as_str() {
+            "GET" => client.get(&url),
+            "POST" => client.post(&url),
+            "PUT" => client.put(&url),
+            "DELETE" => client.delete(&url),
+            "PATCH" => client.patch(&url),
+            "HEAD" => client.head(&url),
+            other => return Err(format!("Metode HTTP tidak didukung: {other}")),
+        };
+        for (k, v) in &headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = body {
+            req = req.body(b);
+        }
+        let resp = req.send().map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().map_err(|e| e.to_string())?.to_vec();
+        Ok((status, bytes))
+    })
+    .join()
+    .map_err(|_| "Thread HTTP panik.".to_string())?
 }
 
 fn http_get_json_with_headers(
@@ -3369,12 +3408,24 @@ pub fn agent_list_skills(app: AppHandle) -> Vec<SkillInfo> {
     out
 }
 
+/// Native file picker (desktop only). On Android there is no system
+/// file picker wired up yet, so this fails loudly instead of
+/// silently returning "cancelled".
+#[cfg(not(target_os = "android"))]
+fn pick_skill_file() -> Result<Option<std::path::PathBuf>, String> {
+    Ok(rfd::FileDialog::new()
+        .add_filter("Skill & Data", &["md", "txt", "csv", "json"])
+        .pick_file())
+}
+
+#[cfg(target_os = "android")]
+fn pick_skill_file() -> Result<Option<std::path::PathBuf>, String> {
+    Err("Pemilih file tidak tersedia di Android.".to_string())
+}
+
 #[tauri::command]
 pub fn agent_add_skill_file(app: AppHandle) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("Skill & Data", &["md", "txt", "csv", "json"])
-        .pick_file()
-    else {
+    let Some(path) = pick_skill_file()? else {
         return Ok(None);
     };
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
