@@ -1,0 +1,20 @@
+name: Test agent (Rust)
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: ['feat/**']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit tests (agent)
+        working-directory: src-tauri
+        run: cargo test --lib
