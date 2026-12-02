@@ -5,6 +5,8 @@ use tauri::webview::{
 };
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 
+mod agent;
+
 /// Width of the sidebar rendered by Sodium's own UI (ui/index.html).
 const SIDEBAR_W: f64 = 76.0;
 
@@ -38,14 +40,6 @@ const MIN_PANE_W: f64 = 400.0;
 /// by the same amount, so the strip (companion name + Ganti /
 /// Tutup buttons) is never covered by the native webview.
 const COMPANION_STRIP_H: f64 = 32.0;
-
-/// Width of the native AI panel (Sodium Beta): mirrors the CSS
-/// `width: min(380px, calc(100vw - 76px))` on #aiPanel, computed
-/// from the window's logical inner width (see ai_panel_width).
-/// While the panel is open the layout pass shrinks the active
-/// service by exactly this much, so the HTML panel and the
-/// native service never overlap.
-const AI_PANEL_W: f64 = 380.0;
 
 #[derive(Default)]
 struct AppState {
@@ -199,6 +193,8 @@ struct AppState {
     /// move/resize events arms one worker thread, not one thread
     /// per event. Same pattern as notif_save_worker.
     gate_check_worker: std::sync::atomic::AtomicBool,
+    /// Sodium AI Agent (v0.17.0): Telegram bot + panel chat state.
+    agent: Mutex<agent::AgentState>,
     /// True while service webviews are hidden because a UI panel
     /// is open (see set_services_visible). The layout pass reads
     /// it so a resize or split change mid-panel cannot flash the
@@ -218,17 +214,6 @@ struct AppState {
     /// a drawer — a UI reload resets it. One flag for both
     /// drawers: the panel machinery never shows two at once.
     drawer_open: Mutex<bool>,
-    /// Whether the native AI panel is open (Sodium Beta only).
-    /// The panel itself is pure UI — no webview is ever created
-    /// for it. This flag is all the layout pass needs and it
-    /// behaves exactly like drawer_open: in single mode the
-    /// layout shrinks the active service by the panel's width
-    /// (the panel pushes it); in split mode the layout parks
-    /// the companion instead, so the panel overlays the right
-    /// pane without touching the pane geometry. Set only
-    /// through ai_set_open; the UI calls it on every panel
-    /// open / close path.
-    ai_open: Mutex<bool>,
     /// True while a divider drag session is polling the cursor.
     split_dragging: std::sync::atomic::AtomicBool,
     /// Folder the Save As dialog starts in: the user's Downloads folder
@@ -421,7 +406,7 @@ fn is_youtube_host(host: &str) -> bool {
     host == "youtube.com" || host.ends_with(".youtube.com")
 }
 
-fn label_for(id: &str) -> String {
+pub(crate) fn label_for(id: &str) -> String {
     format!("service-{id}")
 }
 
@@ -520,18 +505,6 @@ fn drawer_width(window: &tauri::Window) -> f64 {
         .max(0.0)
 }
 
-/// Width of the native AI panel (Sodium Beta): mirrors the CSS
-/// `width: min(380px, calc(100vw - 76px))` on #aiPanel, computed
-/// from the window's logical inner width (the UI webview spans
-/// the whole window, so its 100vw is the inner width). The
-/// layout pass shrinks the active service by exactly this much
-/// while the panel is open.
-fn ai_panel_width(window: &tauri::Window) -> f64 {
-    AI_PANEL_W
-        .min(logical_inner_size(window).width - SIDEBAR_W)
-        .max(0.0)
-}
-
 /// The one layout pass for service webviews: who sits where.
 /// Single mode: the active service fills the content area. Split
 /// mode (on + gate passing): the active service is the main
@@ -546,17 +519,7 @@ fn ai_panel_width(window: &tauri::Window) -> f64 {
 /// the single-mode active service shrinks by the drawer's
 /// width (the drawer pushes it), and in split mode the
 /// companion is parked like a re-pick, so the drawer overlays
-/// the right pane with the pane geometry untouched. The AI
-/// panel (Sodium Beta, ai_open) follows the same rule: it
-/// pushes the single-mode service by its own width, and in
-/// split mode the companion is parked while the panel overlays
-/// the right pane; the main pane's geometry is never touched,
-/// so opening or closing the panel cannot break split layout.
-/// When a drawer and the panel are open at once the drawer
-/// covers the panel, so the drawer's width wins for the
-/// shrink; closing the drawer re-runs this pass and the
-/// panel's width takes over again.
-/// Everything else is parked off-screen at full content size. While a UI panel or the link
+/// the right pane with the pane geometry untouched./// Everything else is parked off-screen at full content size. While a UI panel or the link
 /// popup owns the screen (services_hidden / link_open) nothing
 /// is shown, but positions are still updated so the restore is
 /// exact.
@@ -567,7 +530,6 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let picking = *state.companion_picking.lock().unwrap();
     let drawer = *state.drawer_open.lock().unwrap();
-    let ai = *state.ai_open.lock().unwrap();
     let blocked = *state.services_hidden.lock().unwrap() || *state.link_open.lock().unwrap();
     let avail = csize.width - DIVIDER_W;
     let main_w = avail * clamp_split_ratio(*state.split_ratio.lock().unwrap(), csize.width);
@@ -580,20 +542,11 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             if split {
                 let _ = wv.set_position(cpos);
                 let _ = wv.set_size(LogicalSize::new(main_w, csize.height));
-            } else if drawer || ai {
+            } else if drawer {
                 // A right-side drawer pushes the service
                 // (v0.11.1): the freed strip on the right is
-                // exactly the drawer's CSS width. The AI panel
-                // (Sodium Beta) pushes it the same way by its
-                // own width; while a drawer is open it covers
-                // the panel, so the drawer's width wins and
-                // closing the drawer re-runs this pass with
-                // the panel's width.
-                let shrink = if drawer {
-                    drawer_width(window)
-                } else {
-                    ai_panel_width(window)
-                };
+                // exactly the drawer's CSS width.
+                let shrink = drawer_width(window);
                 let _ = wv.set_position(cpos);
                 let _ = wv.set_size(LogicalSize::new(
                     (csize.width - shrink).max(0.0),
@@ -608,7 +561,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             } else {
                 let _ = wv.show();
             }
-        } else if split && !picking && !drawer && !ai && Some(label) == companion.as_deref() {
+        } else if split && !picking && !drawer && Some(label) == companion.as_deref() {
             // Below the UI's companion header strip (v0.9.1):
             // the strip owns the top COMPANION_STRIP_H px of
             // the right pane, so the webview starts lower and
@@ -1803,7 +1756,7 @@ fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification)
 /// every field is type-checked and clamped. Anything else
 /// is dropped silently.
 fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
-    if text.len() > 8192 {
+    if text.len() > 65536 {
         return;
     }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -1812,8 +1765,15 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
     if v.get("v").and_then(|x| x.as_u64()) != Some(1) {
         return;
     }
+    let msg_type = v.get("t").and_then(|x| x.as_str());
+    if msg_type != Some("agent_res") && text.len() > 8192 {
+        return;
+    }
     let state = app.state::<AppState>();
-    match v.get("t").and_then(|x| x.as_str()) {
+    match msg_type {
+        Some("agent_res") => {
+            agent::handle_eval_result(&state, id, &v);
+        }
         Some("notif") => {
             // Recorded for the notification panel (v0.11.0),
             // capped so a notification-happy page cannot grow
@@ -2410,133 +2370,6 @@ fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
-}
-
-// ---------------------------------------------------------------------
-// AI panel (Sodium Beta only): a NATIVE Gemini chat drawn by the UI
-// itself in a right-hand column — there is no AI webview. Rust only
-// reserves the layout space (ai_set_open, which the layout pass
-// treats exactly like a drawer) and provides the "screen context"
-// extraction: the active service's visible text, which the UI
-// attaches to the next Gemini API request, because the Gemini API
-// cannot see inside a service webview. The extraction runs on the
-// active service's EXISTING webview handle — it creates nothing,
-// and it never touches the lifecycle machinery (no switch, no
-// eviction, no parking), so the v0.16.3/v0.16.4 lifecycle
-// discipline is unaffected.
-// ---------------------------------------------------------------------
-
-/// Run a script in a webview via WebView2's ExecuteScript and wait
-/// for its result (the JSON-encoded return value). Tauri's own
-/// `eval` is fire-and-forget, so this goes through webview2-com:
-/// `with_webview` runs the call on the main thread, the completion
-/// handler sends the result over a channel, and the caller waits
-/// for it on a blocking thread — never on the main thread, so the
-/// UI cannot deadlock waiting for its own message pump.
-#[cfg(target_os = "windows")]
-async fn run_script_with_result(
-    wv: tauri::Webview,
-    script: String,
-) -> Result<String, String> {
-    use std::sync::mpsc;
-    use webview2_com::ExecuteScriptCompletedHandler;
-    use windows::core::PCWSTR;
-
-    let (tx, rx) = mpsc::channel::<Result<String, String>>();
-    let queued = wv.with_webview(move |platform| {
-        let tx_handler = tx.clone();
-        let outcome = (move || -> Result<(), String> {
-            let core = unsafe { platform.controller().CoreWebView2() }
-                .map_err(|e| e.to_string())?;
-            let wide: Vec<u16> = script.encode_utf16().chain(std::iter::once(0)).collect();
-            let handler = ExecuteScriptCompletedHandler::create(Box::new(
-                move |error: windows::core::Result<()>, result: String| {
-                    let msg = error.map(|_| result).map_err(|e| e.to_string());
-                    let _ = tx_handler.send(msg);
-                    Ok(())
-                },
-            ));
-            unsafe { core.ExecuteScript(PCWSTR(wide.as_ptr()), &handler) }
-                .map_err(|e| e.to_string())?;
-            Ok(())
-        })();
-        if let Err(e) = outcome {
-            let _ = tx.send(Err(e));
-        }
-    });
-    if let Err(e) = queued {
-        return Err(e.to_string());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        rx.recv_timeout(std::time::Duration::from_secs(10))
-            .map_err(|_| "script timed out".to_string())?
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Non-Windows fallback: Sodium ships for Windows only, this just
-/// keeps the crate compiling elsewhere.
-#[cfg(not(target_os = "windows"))]
-async fn run_script_with_result(
-    _wv: tauri::Webview,
-    _script: String,
-) -> Result<String, String> {
-    Err("AI panel context bridge is Windows-only".into())
-}
-
-/// Record whether the native AI panel is open and relayout: the
-/// layout pass shrinks the active service by the panel's width
-/// while it is open (single mode) or parks the split companion
-/// (split mode), and restores the exact previous geometry when
-/// it closes. The panel itself is pure UI — no webview is
-/// created. Same shape as set_drawer_open.
-#[tauri::command]
-fn ai_set_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
-    *state.ai_open.lock().unwrap() = open;
-    if let Some(window) = state.main_window.lock().unwrap().clone() {
-        layout_services(&app, &state, &window);
-    }
-}
-
-/// Extract the active service's visible text for the AI panel:
-/// page title + URL + innerText, assembled into the context block
-/// the UI attaches to the next Gemini request. Read-only: it runs
-/// a script on the already-existing active webview and changes
-/// no layout, lifecycle or eviction state.
-#[tauri::command]
-async fn ai_extract_context(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    let active = state.active.lock().unwrap().clone();
-    let Some(label) = active else {
-        return Err("Tidak ada layanan aktif".into());
-    };
-    let Some(wv) = app.get_webview(&label) else {
-        return Err("Tidak ada layanan aktif".into());
-    };
-    let script = "(function(){var t=(document.body&&document.body.innerText)||\"\";return JSON.stringify({title:document.title||\"\",url:location.href,text:t.slice(0,20000)})})()";
-    let raw = run_script_with_result(wv, script.to_string()).await?;
-    // ExecuteScript returns the script's value JSON-encoded: here a
-    // JSON string whose content is itself JSON, so unwrap twice.
-    let inner: String = serde_json::from_str(&raw).unwrap_or(raw);
-    let parsed: serde_json::Value =
-        serde_json::from_str(&inner).map_err(|e| e.to_string())?;
-    let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("");
-    let url = parsed.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let text = parsed.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let name = if title.is_empty() {
-        id_from_label(&label).to_string()
-    } else {
-        title.to_string()
-    };
-    let mut out = format!("[Konteks layar Sodium — layanan: {name}, alamat: {url}]\n{text}");
-    // Keep the attached context a sane size for a chat prompt.
-    if out.chars().count() > 12000 {
-        out = out.chars().take(12000).collect();
-    }
-    Ok(out)
 }
 
 /// Open the link popup over the active service, or navigate it if it is
@@ -3291,17 +3124,22 @@ fn preserve_lock_key(path: &std::path::Path, data: String) -> String {
     let Some(obj) = incoming.as_object_mut() else {
         return data;
     };
-    if obj.contains_key("sodium.lock") {
-        return data;
-    }
     let Ok(text) = std::fs::read_to_string(path) else {
         return data;
     };
     let Ok(existing) = serde_json::from_str::<serde_json::Value>(&text) else {
         return data;
     };
-    if let Some(lock) = existing.get("sodium.lock") {
-        obj.insert("sodium.lock".to_string(), lock.clone());
+    let mut changed = false;
+    for key in ["sodium.lock", "sodium.agentSecrets"] {
+        if !obj.contains_key(key) {
+            if let Some(val) = existing.get(key) {
+                obj.insert(key.to_string(), val.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
         if let Ok(out) = serde_json::to_string(&incoming) {
             return out;
         }
@@ -3353,7 +3191,7 @@ fn config_file_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path().app_data_dir().ok().map(|d| d.join("config.json"))
 }
 
-fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
+pub(crate) fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
     let Some(path) = config_file_path(app) else {
         return serde_json::Value::Null;
     };
@@ -3363,7 +3201,7 @@ fn read_config_value(app: &tauri::AppHandle) -> serde_json::Value {
     serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
 }
 
-fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn write_config_value(app: &tauri::AppHandle, value: &serde_json::Value) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join("config.json.tmp");
@@ -3400,7 +3238,7 @@ fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result
 
 /// Minimal standard-base64 codec for the DPAPI blobs — small
 /// enough to write by hand rather than take a dependency for.
-fn b64_encode(data: &[u8]) -> String {
+pub(crate) fn b64_encode(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
@@ -3418,7 +3256,7 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-fn b64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -3462,7 +3300,7 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
 /// (the PIN). CRYPTPROTECT_UI_FORBIDDEN guarantees no system
 /// prompt can ever appear from this call.
 #[cfg(windows)]
-fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -3497,14 +3335,14 @@ fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String>
 }
 
 #[cfg(not(windows))]
-fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     Err("DPAPI hanya tersedia di Windows.".to_string())
 }
 
 /// Trial decryption is the PIN check: DPAPI integrity makes a
 /// wrong entropy fail instead of returning garbage.
 #[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -3539,14 +3377,14 @@ fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, Strin
 }
 
 #[cfg(not(windows))]
-fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     Err("DPAPI hanya tersedia di Windows.".to_string())
 }
 
 /// The lock token: 32 bytes from the Windows cryptographic
 /// RNG (BCryptGenRandom with the system-preferred RNG).
 #[cfg(windows)]
-fn random_token() -> Result<Vec<u8>, String> {
+pub(crate) fn random_token() -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
         BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
     };
@@ -3559,7 +3397,7 @@ fn random_token() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn random_token() -> Result<Vec<u8>, String> {
+pub(crate) fn random_token() -> Result<Vec<u8>, String> {
     Err("RNG sistem hanya tersedia di Windows.".to_string())
 }
 
@@ -3942,6 +3780,104 @@ fn import_config() -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
+#[tauri::command]
+fn print_active_service(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let active = state.active.lock().unwrap().clone();
+    let Some(label) = active else {
+        return Err("Belum ada layanan yang aktif.".to_string());
+    };
+    let Some(wv) = app.get_webview(&label) else {
+        return Err("Webview layanan belum terbuka.".to_string());
+    };
+    wv.eval("window.print();").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn print_link_popup(app: tauri::AppHandle) -> Result<(), String> {
+    let Some(wv) = app.get_webview(POPUP_LABEL) else {
+        return Err("Popup tautan belum terbuka.".to_string());
+    };
+    wv.eval("window.print();").map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn copy_file_to_clipboard(path: String) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
+
+    if !std::path::Path::new(&path).is_file() {
+        return Err("Berkas tidak ditemukan.".to_string());
+    }
+
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0); // null-terminate path
+    wide.push(0); // double-null-terminate file list
+
+    let header_size = std::mem::size_of::<DropFiles>();
+    let total_bytes = header_size + wide.len() * 2;
+
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)
+            .map_err(|e| format!("GlobalAlloc gagal: {e}"))?;
+        let ptr = GlobalLock(hglobal) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hglobal));
+            return Err("GlobalLock gagal".to_string());
+        }
+
+        let df = DropFiles {
+            p_files: header_size as u32,
+            pt_x: 0,
+            pt_y: 0,
+            f_nc: 0,
+            f_wide: 1,
+        };
+        std::ptr::copy_nonoverlapping(&df as *const DropFiles as *const u8, ptr, header_size);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr() as *const u8,
+            ptr.add(header_size),
+            wide.len() * 2,
+        );
+        let _ = GlobalUnlock(hglobal);
+
+        if let Err(e) = OpenClipboard(None) {
+            let _ = GlobalFree(Some(hglobal));
+            return Err(format!("OpenClipboard gagal: {e}"));
+        }
+        let _ = EmptyClipboard();
+        // CF_HDROP = 15; if SetClipboardData succeeds, the OS owns hglobal.
+        let set_res = SetClipboardData(15, Some(HANDLE(hglobal.0)));
+        let _ = CloseClipboard();
+        if let Err(e) = set_res {
+            let _ = GlobalFree(Some(hglobal));
+            return Err(format!("SetClipboardData gagal: {e}"));
+        }
+        let _ = HGLOBAL::default(); // keep import clean
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn copy_file_to_clipboard(_path: String) -> Result<(), String> {
+    Err("Salin file ke clipboard hanya tersedia di Windows.".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -4073,8 +4009,6 @@ pub fn run() {
             start_service_hidden,
             set_services_visible,
             set_drawer_open,
-            ai_set_open,
-            ai_extract_context,
             close_service,
             close_webview,
             set_pinned,
@@ -4099,6 +4033,9 @@ pub fn run() {
             reload_service,
             reveal_file,
             open_file,
+            copy_file_to_clipboard,
+            print_active_service,
+            print_link_popup,
             download_cancel,
             download_pause,
             download_resume,
@@ -4122,7 +4059,23 @@ pub fn run() {
             lock_hello_disable,
             lock_hello_verify,
             set_lock_idle,
-            set_app_locked
+            set_app_locked,
+            agent::agent_set_config,
+            agent::agent_test_telegram,
+            agent::agent_test_telegram_send,
+            agent::agent_detect_chat_id,
+            agent::agent_send,
+            agent::agent_abort,
+            agent::agent_history,
+            agent::agent_clear_history,
+            agent::agent_fetch_models,
+            agent::agent_confirm,
+            agent::agent_list_skills,
+            agent::agent_add_skill_file,
+            agent::agent_save_skill,
+            agent::agent_delete_skill,
+            agent::agent_load_secrets,
+            agent::agent_save_secrets
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
