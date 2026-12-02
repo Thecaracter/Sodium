@@ -67,7 +67,11 @@ jobs:
           test -f src-tauri/icons/32x32.png || { echo "icon generation failed"; ls -R src-tauri/icons icons 2>/dev/null; exit 1; }
           ls src-tauri/icons
       - name: Build Android debug APK (aarch64)
-        run: npx tauri android build --target aarch64
+        # --debug: APK debug otomatis di-sign dengan debug keystore
+        # (bisa di-install langsung); tanpa flag ini CLI membangun
+        # release (unsigned) dan glob upload `**/debug/*.apk` tidak
+        # menemukan apa-apa.
+        run: npx tauri android build --target aarch64 --debug
       - uses: actions/upload-artifact@v4
         if: always()
         with:
