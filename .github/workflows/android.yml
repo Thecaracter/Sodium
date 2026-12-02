@@ -18,6 +18,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      - name: Install Tauri CLI as cargo subcommand
+        # Gradle task `rustBuildArm64Release` menjalankan `cargo tauri
+        # android android-studio-script`; tanpa `cargo-tauri` di PATH,
+        # cargo gagal dengan "no such command: `tauri`" (padahal `npx
+        # tauri` sendiri jalan — itu binary npm, bukan subcommand cargo).
+        run: cargo install tauri-cli --version "^2" --locked
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
