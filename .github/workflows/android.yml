@@ -39,6 +39,27 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
       - run: npm install
+      - name: Generate app icon (512x512 "Na" tile, Linux)
+        run: |
+          # tauri::generate_context!() butuh src-tauri/icons/32x32.png;
+          # repo tidak menyimpan ikon (build.yml membangkitkannya di
+          # Windows via System.Drawing). Versi Linux: Pillow.
+          python3 -c "import PIL" 2>/dev/null || python3 -m pip install --quiet --break-system-packages pillow
+          python3 - <<'PY'
+          from PIL import Image, ImageDraw, ImageFont
+          img = Image.new("RGB", (512, 512), (245, 197, 24))
+          d = ImageDraw.Draw(img)
+          try:
+              font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 200)
+          except OSError:
+              font = ImageFont.load_default()
+          d.text((256, 256), "Na", fill=(20, 22, 26), font=font, anchor="mm")
+          img.save("app-icon.png")
+          PY
+          npx tauri icon app-icon.png
+          if [ ! -f src-tauri/icons/icon.ico ] && [ -d icons ]; then mkdir -p src-tauri/icons && cp icons/* src-tauri/icons/; fi
+          test -f src-tauri/icons/32x32.png || { echo "icon generation failed"; ls -R src-tauri/icons icons 2>/dev/null; exit 1; }
+          ls src-tauri/icons
       - name: Build Android debug APK (aarch64)
         run: npx tauri android build --target aarch64
       - uses: actions/upload-artifact@v4
