@@ -4026,7 +4026,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_platform() {
+    fn classify_platform_detects_services() {
         assert_eq!(
             classify_platform("https://shopee.co.id/product/1"),
             "Shopee"
