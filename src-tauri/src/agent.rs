@@ -3463,3 +3463,674 @@ pub fn agent_save_secrets(
     };
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- CSV / tabel ----------
+
+    fn sample_table_rows() -> Vec<Vec<String>> {
+        vec![
+            vec!["Nama".into(), "Kota".into(), "Total".into()],
+            vec!["Toko A".into(), "Jakarta".into(), "12000".into()],
+            vec!["Toko B".into(), "Bandung".into(), "1.500,50".into()],
+            vec!["Toko C".into(), "Jakarta".into(), "8000".into()],
+            vec!["Toko D".into(), "Surabaya".into(), "2500".into()],
+            vec!["Toko E".into(), "Medan".into(), "0".into()],
+        ]
+    }
+
+    #[test]
+    fn csv_parses_simple_rows() {
+        let rows = parse_csv("nama,total\nToko A,12000\nToko B,2500\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], vec!["nama", "total"]);
+        assert_eq!(rows[1], vec!["Toko A", "12000"]);
+        assert_eq!(rows[2], vec!["Toko B", "2500"]);
+        assert!(parse_csv("").is_empty());
+    }
+
+    #[test]
+    fn csv_quoted_fields_and_escaped_quotes() {
+        let rows = parse_csv("nama,catatan\n\"Toko, Jaya\",\"dia bilang \"\"halo\"\"\"\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][0], "Toko, Jaya");
+        assert_eq!(rows[1][1], "dia bilang \"halo\"");
+    }
+
+    #[test]
+    fn csv_multiline_quoted_field() {
+        let rows = parse_csv("a,b\n\"x\ny\",2\n3,4\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1], vec!["x\ny", "2"]);
+        assert_eq!(rows[2], vec!["3", "4"]);
+    }
+
+    #[test]
+    fn csv_bom_and_crlf() {
+        let rows = parse_csv("\u{feff}nama,total\r\nToko A,12000\r\nToko B,2500\r\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], vec!["nama", "total"]);
+        assert_eq!(rows[1][0], "Toko A");
+        assert_eq!(rows[2][1], "2500");
+    }
+
+    #[test]
+    fn csv_tab_delimiter_and_empty_lines_skipped() {
+        let rows = parse_csv("nama\ttotal\n\nToko A\t12000\n\nToko B\t2500\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], vec!["nama", "total"]);
+        assert_eq!(rows[1], vec!["Toko A", "12000"]);
+        assert_eq!(rows[2], vec!["Toko B", "2500"]);
+    }
+
+    #[test]
+    fn detect_csv_delim_comma_tab_fallback() {
+        assert_eq!(detect_csv_delim("a,b,c"), ',');
+        assert_eq!(detect_csv_delim("a\tb\tc"), '\t');
+        // Campuran koma + tab: fallback ke koma.
+        assert_eq!(detect_csv_delim("a\tb,c"), ',');
+        assert_eq!(detect_csv_delim(""), ',');
+    }
+
+    #[test]
+    fn parse_decimal_plain_and_indonesian() {
+        assert!((parse_decimal("42").unwrap() - 42.0).abs() < 1e-9);
+        assert!((parse_decimal(" 12.5 ").unwrap() - 12.5).abs() < 1e-9);
+        assert!((parse_decimal("1 000").unwrap() - 1000.0).abs() < 1e-9);
+        // Format Indonesia: 1.234.567,89 -> 1234567.89 ; 12,5 -> 12.5
+        assert!((parse_decimal("1.234.567,89").unwrap() - 1234567.89).abs() < 1e-6);
+        assert!((parse_decimal("12,5").unwrap() - 12.5).abs() < 1e-9);
+        assert!((parse_decimal("1.500,50").unwrap() - 1500.5).abs() < 1e-9);
+        assert!(parse_decimal("").is_none());
+        assert!(parse_decimal("   ").is_none());
+        assert!(parse_decimal("abc").is_none());
+        assert!(parse_decimal("Rp 1.000").is_none());
+    }
+
+    #[test]
+    fn clip_cell_truncates_to_100_chars() {
+        assert_eq!(clip_cell("pendek"), "pendek");
+        let exactly_100 = "x".repeat(100);
+        assert_eq!(clip_cell(&exactly_100), exactly_100);
+        let long = "x".repeat(150);
+        assert_eq!(clip_cell(&long).chars().count(), 100);
+        // Dihitung per karakter, bukan per byte.
+        let unicode = "\u{e9}".repeat(150);
+        assert_eq!(clip_cell(&unicode).chars().count(), 100);
+    }
+
+    #[test]
+    fn table_args_columns_filter_limit_offset_summary() {
+        let args = serde_json::json!({
+            "columns": "Nama, Total",
+            "filter": " lunas ",
+            "limit": 10,
+            "offset": 5,
+            "summary": true
+        });
+        let (cols, filter, limit, offset, summary) = table_args(&args);
+        assert_eq!(cols, vec!["Nama", "Total"]);
+        assert_eq!(filter, "lunas");
+        assert_eq!(limit, 10);
+        assert_eq!(offset, 5);
+        assert!(summary);
+
+        // Default saat argumen tidak ada.
+        let (cols, filter, limit, offset, summary) = table_args(&serde_json::json!({}));
+        assert!(cols.is_empty());
+        assert_eq!(filter, "");
+        assert_eq!(limit, MAX_CSV_ROWS);
+        assert_eq!(offset, 0);
+        assert!(!summary);
+
+        // Limit di-clamp ke 1..=50.
+        let (_, _, limit, _, _) = table_args(&serde_json::json!({ "limit": 0 }));
+        assert_eq!(limit, 1);
+        let (_, _, limit, _, _) = table_args(&serde_json::json!({ "limit": 999 }));
+        assert_eq!(limit, MAX_CSV_ROWS);
+
+        // Kolom kosong diabaikan.
+        let (cols, _, _, _, _) = table_args(&serde_json::json!({ "columns": "a,, b , " }));
+        assert_eq!(cols, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn csv_table_output_pagination() {
+        let out: serde_json::Value =
+            serde_json::from_str(&csv_table_output(sample_table_rows(), &[], "", 2, 0, false))
+                .unwrap();
+        assert_eq!(out["mode"], "rows");
+        assert_eq!(out["total_rows"], 5);
+        assert_eq!(out["returned"], 2);
+        assert_eq!(out["offset"], 0);
+        assert!(out["has_more"].as_bool().unwrap());
+        assert_eq!(out["rows"][0][0], "Toko A");
+
+        let out: serde_json::Value =
+            serde_json::from_str(&csv_table_output(sample_table_rows(), &[], "", 2, 4, false))
+                .unwrap();
+        assert_eq!(out["returned"], 1);
+        assert!(!out["has_more"].as_bool().unwrap());
+        assert_eq!(out["rows"][0][0], "Toko E");
+
+        // Offset di luar data: 0 baris, tidak ada lagi.
+        let out: serde_json::Value =
+            serde_json::from_str(&csv_table_output(sample_table_rows(), &[], "", 2, 5, false))
+                .unwrap();
+        assert_eq!(out["returned"], 0);
+        assert!(!out["has_more"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn csv_table_output_column_selection() {
+        // Nama kolom case-insensitive, hasil pakai header asli.
+        let out: serde_json::Value = serde_json::from_str(&csv_table_output(
+            sample_table_rows(),
+            &["total".to_string()],
+            "",
+            50,
+            0,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(out["columns"], serde_json::json!(["Total"]));
+        assert_eq!(out["rows"][0], serde_json::json!(["12000"]));
+        assert_eq!(out["rows"][1], serde_json::json!(["1.500,50"]));
+
+        // Kolom tidak dikenal -> error JSON.
+        let err = csv_table_output(
+            sample_table_rows(),
+            &["tidak_ada".to_string()],
+            "",
+            50,
+            0,
+            false,
+        );
+        assert!(err.contains("tidak ditemukan"));
+    }
+
+    #[test]
+    fn csv_table_output_filter() {
+        let out: serde_json::Value = serde_json::from_str(&csv_table_output(
+            sample_table_rows(),
+            &[],
+            "jakarta",
+            50,
+            0,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(out["total_rows"], 2);
+        assert_eq!(out["rows"][0][0], "Toko A");
+        assert_eq!(out["rows"][1][0], "Toko C");
+
+        // Filter yang tidak cocok -> 0 baris.
+        let out: serde_json::Value = serde_json::from_str(&csv_table_output(
+            sample_table_rows(),
+            &[],
+            "xyz-tidak-ada",
+            50,
+            0,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(out["total_rows"], 0);
+        assert_eq!(out["returned"], 0);
+    }
+
+    #[test]
+    fn csv_table_output_summary_numeric() {
+        let out: serde_json::Value = serde_json::from_str(&csv_table_output(
+            sample_table_rows(),
+            &[],
+            "",
+            50,
+            0,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(out["mode"], "summary");
+        assert_eq!(out["total_rows"], 5);
+        // Total: 12000 + 1500.5 + 8000 + 2500 + 0 = 24000.5
+        let num = &out["numeric"]["Total"];
+        assert_eq!(num["count"], 5);
+        assert!((num["sum"].as_f64().unwrap() - 24000.5).abs() < 1e-6);
+        assert!((num["min"].as_f64().unwrap() - 0.0).abs() < 1e-9);
+        assert!((num["max"].as_f64().unwrap() - 12000.0).abs() < 1e-9);
+        assert!((num["avg"].as_f64().unwrap() - 4800.1).abs() < 1e-6);
+        // Kolom non-numerik tidak masuk ringkasan.
+        assert!(out["numeric"].get("Kota").is_none());
+        assert!(out["numeric"].get("Nama").is_none());
+        // Contoh baris maksimal 3.
+        assert_eq!(out["sample_rows"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn csv_table_output_errors_and_short_rows() {
+        let err = csv_table_output(vec![], &[], "", 50, 0, false);
+        assert!(err.contains("File kosong"));
+
+        // Baris lebih pendek dari header: sel kosong diisi "".
+        let rows = vec![
+            vec!["Nama".into(), "Kota".into(), "Total".into()],
+            vec!["Hanya Nama".into()],
+        ];
+        let out: serde_json::Value =
+            serde_json::from_str(&csv_table_output(rows, &[], "", 50, 0, false)).unwrap();
+        assert_eq!(out["total_rows"], 1);
+        assert_eq!(
+            out["rows"][0],
+            serde_json::json!(["Hanya Nama", "", ""])
+        );
+    }
+
+    #[test]
+    fn csv_table_output_truncates_huge_output() {
+        let headers: Vec<String> = (0..200).map(|i| format!("c{i}")).collect();
+        let mut rows = vec![headers];
+        rows.push(vec!["x".repeat(100); 200]);
+        let out = csv_table_output(rows, &[], "", 50, 0, false);
+        assert_eq!(out.len(), MAX_TABLE_CHARS);
+    }
+
+    #[test]
+    fn sheet_export_url_full_url_and_id() {
+        let url = sheet_export_url(
+            "https://docs.google.com/spreadsheets/d/1AbC2dEf/edit#gid=0",
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://docs.google.com/spreadsheets/d/1AbC2dEf/export?format=csv&gid=0"
+        );
+        // ID saja + gid tab lain.
+        let url = sheet_export_url("1AbC2dEf", 5).unwrap();
+        assert_eq!(
+            url,
+            "https://docs.google.com/spreadsheets/d/1AbC2dEf/export?format=csv&gid=5"
+        );
+        // ID dengan query string tetap terbaca.
+        let url = sheet_export_url("1AbC2dEf?foo=1", 2).unwrap();
+        assert!(url.contains("/d/1AbC2dEf/export"));
+        assert!(url.ends_with("gid=2"));
+    }
+
+    #[test]
+    fn sheet_export_url_invalid_inputs() {
+        // URL http tanpa pola /d/<ID>/.
+        assert!(sheet_export_url("https://example.com/sheet", 0).is_err());
+        // Karakter tidak valid di ID.
+        assert!(sheet_export_url("id dengan spasi", 0).is_err());
+        assert!(sheet_export_url("a/b", 0).is_err());
+        assert!(sheet_export_url("", 0).is_err());
+        // ID lebih dari 100 karakter.
+        assert!(sheet_export_url(&"a".repeat(101), 0).is_err());
+    }
+
+    // ---------- Memory / secret ----------
+
+    #[test]
+    fn looks_like_secret_rejects_secrets() {
+        for s in [
+            "api_key saya adalah xyz",
+            "apikey=123",
+            "pakai api-key ini",
+            "my api key: abc",
+            "token: abc123",
+            "password rahasia",
+            "passwd=123",
+            "sk-1234567890abcdef",
+            "Bearer xyz",
+            "ini private key saya",
+            "tg_token jangan disimpan",
+            "SECRET-nya di sini",
+        ] {
+            assert!(looks_like_secret(s), "seharusnya ditolak: {s}");
+        }
+    }
+
+    #[test]
+    fn looks_like_secret_accepts_plain_text() {
+        for s in [
+            "ingatkan saya beli susu besok",
+            "toko buka jam sembilan",
+            "jadwal dokter gigi hari senin",
+            "saya suka nasi goreng",
+        ] {
+            assert!(!looks_like_secret(s), "seharusnya diterima: {s}");
+        }
+    }
+
+    #[test]
+    fn memory_words_tokenizes() {
+        assert_eq!(
+            memory_words("Saya Suka Nasi Goreng!"),
+            vec!["saya", "suka", "nasi", "goreng"]
+        );
+        // Kata di bawah 3 huruf dibuang.
+        assert!(memory_words("a di ke").is_empty());
+        assert_eq!(
+            memory_words("Halo, Dunia-123!"),
+            vec!["halo", "dunia", "123"]
+        );
+    }
+
+    #[test]
+    fn hex_encode_basic() {
+        assert_eq!(hex_encode(&[0x00, 0xff, 0xab, 0x10]), "00ffab10");
+        assert_eq!(hex_encode(&[]), "");
+    }
+
+    #[test]
+    fn cosine_identical_orthogonal_zero() {
+        let a = vec![1.0f32, 2.0, 3.0];
+        assert!((cosine(&a, &a) - 1.0).abs() < 1e-6);
+        assert!((cosine(&[1.0, 0.0], &[0.0, 1.0])).abs() < 1e-9);
+        // Berlawanan arah -> -1.
+        assert!((cosine(&[1.0, 0.0], &[-1.0, 0.0]) + 1.0).abs() < 1e-6);
+        // Vektor nol tidak boleh NaN/panic.
+        let z = cosine(&[0.0, 0.0], &[1.0, 2.0]);
+        assert_eq!(z, 0.0);
+        assert!(!z.is_nan());
+        // Panjang berbeda / kosong -> 0.
+        assert_eq!(cosine(&[1.0, 2.0], &[1.0]), 0.0);
+        assert_eq!(cosine(&[], &[]), 0.0);
+    }
+
+    #[test]
+    fn vec_blob_roundtrip() {
+        let v: Vec<f32> = (0..EMBED_DIM).map(|i| i as f32 * 0.5).collect();
+        let blob = vec_to_blob(&v);
+        assert_eq!(blob.len(), EMBED_DIM * 4);
+        let back = blob_to_vec(&blob).expect("roundtrip blob");
+        assert_eq!(back.len(), EMBED_DIM);
+        assert_eq!(back, v);
+    }
+
+    #[test]
+    fn blob_to_vec_rejects_corrupt_lengths() {
+        assert!(blob_to_vec(&[]).is_none());
+        assert!(blob_to_vec(&vec![0u8; 10]).is_none());
+        assert!(blob_to_vec(&vec![0u8; EMBED_DIM * 4 - 1]).is_none());
+        assert!(blob_to_vec(&vec![0u8; EMBED_DIM * 4 + 4]).is_none());
+        // Blob kosong dari vektor kosong juga ditolak.
+        assert!(blob_to_vec(&vec_to_blob(&[])).is_none());
+    }
+
+    #[test]
+    fn agent_memory_serde_roundtrip() {
+        let m = AgentMemory {
+            id: "m1".to_string(),
+            text: "toko buka jam sembilan".to_string(),
+            tags: vec!["toko".to_string(), "jam".to_string()],
+            importance: 2,
+            created: 1,
+            updated: 2,
+            used: 3,
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        let back: AgentMemory = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.id, "m1");
+        assert_eq!(back.text, "toko buka jam sembilan");
+        assert_eq!(back.tags, vec!["toko", "jam"]);
+        assert_eq!(back.importance, 2);
+        assert_eq!(back.used, 3);
+    }
+
+    // ---------- Lapisan SQLite (in-memory, tanpa AppHandle) ----------
+
+    /// DB test: skema disalin dari `open_memory_db` (tabel + FTS5 +
+    /// trigger). `fts_ok` mengikuti hasil pembuatan FTS, sama seperti
+    /// kode produksi.
+    fn open_test_memory_db() -> MemoryDb {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                importance INTEGER NOT NULL DEFAULT 2,
+                created INTEGER NOT NULL,
+                updated INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0,
+                embedding BLOB
+            );",
+        )
+        .unwrap();
+        let fts_ok = conn
+            .execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, tags, content='memories', content_rowid='rowid');
+                 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                   INSERT INTO memories_fts(rowid, text, tags) VALUES (new.rowid, new.text, new.tags);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                   INSERT INTO memories_fts(memories_fts, rowid, text, tags) VALUES ('delete', old.rowid, old.text, old.tags);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                   INSERT INTO memories_fts(memories_fts, rowid, text, tags) VALUES ('delete', old.rowid, old.text, old.tags);
+                   INSERT INTO memories_fts(rowid, text, tags) VALUES (new.rowid, new.text, new.tags);
+                 END;",
+            )
+            .is_ok();
+        MemoryDb { conn, fts_ok }
+    }
+
+    fn insert_test_memory(
+        db: &MemoryDb,
+        id: &str,
+        text: &str,
+        tags_json: &str,
+        embedding: Option<Vec<u8>>,
+    ) -> i64 {
+        db.conn
+            .execute(
+                "INSERT INTO memories (id, text, tags, importance, created, updated, used, embedding)
+                 VALUES (?1, ?2, ?3, 2, 1000, 1000, 0, ?4)",
+                rusqlite::params![id, text, tags_json, embedding],
+            )
+            .unwrap();
+        db.conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn memory_db_insert_and_read_all() {
+        let db = open_test_memory_db();
+        let emb: Vec<f32> = (0..EMBED_DIM).map(|i| i as f32 * 0.25).collect();
+        insert_test_memory(
+            &db,
+            "m1",
+            "toko buka jam sembilan",
+            "[\"toko\",\"jam\"]",
+            Some(vec_to_blob(&emb)),
+        );
+        insert_test_memory(&db, "m2", "jadwal dokter gigi", "[\"dokter\"]", None);
+
+        let mut rows = db_all_memories(&db);
+        rows.sort_by(|a, b| a.1.id.cmp(&b.1.id));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1.text, "toko buka jam sembilan");
+        assert_eq!(rows[0].1.tags, vec!["toko", "jam"]);
+        assert_eq!(rows[0].2, Some(emb));
+        assert_eq!(rows[1].1.text, "jadwal dokter gigi");
+        assert!(rows[1].2.is_none());
+    }
+
+    #[test]
+    fn memory_db_fts_search_and_delete() {
+        let db = open_test_memory_db();
+        let row1 = insert_test_memory(
+            &db,
+            "m1",
+            "toko shopee buka jam sembilan",
+            "[\"toko\",\"shopee\"]",
+            None,
+        );
+        let row2 = insert_test_memory(
+            &db,
+            "m2",
+            "jadwal dokter gigi hari senin",
+            "[\"dokter\"]",
+            None,
+        );
+        if !db.fts_ok {
+            // FTS5 tidak tersedia di build SQLite ini: recall memakai
+            // fallback substring, jadi pencocokan FTS harus kosong.
+            assert!(fts_match_rowids(&db, "shopee").is_empty());
+            return;
+        }
+        assert_eq!(
+            fts_match_rowids(&db, "shopee"),
+            HashSet::from([row1])
+        );
+        assert_eq!(
+            fts_match_rowids(&db, "dokter"),
+            HashSet::from([row2])
+        );
+        // Tidak ada kata kunci / tidak cocok -> kosong.
+        assert!(fts_match_rowids(&db, "").is_empty());
+        assert!(fts_match_rowids(&db, "a di").is_empty());
+        assert!(fts_match_rowids(&db, "xyz-tidak-ada").is_empty());
+
+        // Hapus baris -> trigger FTS ikut menghapusnya.
+        db.conn
+            .execute(
+                "DELETE FROM memories WHERE id = ?1",
+                rusqlite::params!["m1"],
+            )
+            .unwrap();
+        assert!(fts_match_rowids(&db, "shopee").is_empty());
+        assert_eq!(
+            fts_match_rowids(&db, "dokter"),
+            HashSet::from([row2])
+        );
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // ---------- Util lain ----------
+
+    #[test]
+    fn normalize_api_base_trims_slashes() {
+        assert_eq!(
+            normalize_api_base(" https://api.example.com/ "),
+            "https://api.example.com"
+        );
+        assert_eq!(normalize_api_base("https://x///"), "https://x");
+        assert_eq!(normalize_api_base(""), "");
+    }
+
+    #[test]
+    fn classify_platform_detects_services() {
+        assert_eq!(
+            classify_platform("https://shopee.co.id/product/1"),
+            "Shopee"
+        );
+        assert_eq!(
+            classify_platform("HTTPS://WWW.TOKOPEDIA.COM/x"),
+            "Tokopedia"
+        );
+        assert_eq!(
+            classify_platform("https://web.whatsapp.com/"),
+            "WhatsApp"
+        );
+        assert_eq!(classify_platform("https://telegram.org/dl"), "Telegram");
+        assert_eq!(classify_platform("https://example.com"), "Web");
+    }
+
+    #[test]
+    fn parse_http_url_variants() {
+        let p = parse_http_url("https://example.com/path?q=1").unwrap();
+        assert!(p.https);
+        assert_eq!(p.host, "example.com");
+        assert_eq!(p.port, 443);
+        assert_eq!(p.path_and_query, "/path?q=1");
+
+        let p = parse_http_url("http://localhost:8080/").unwrap();
+        assert!(!p.https);
+        assert_eq!(p.host, "localhost");
+        assert_eq!(p.port, 8080);
+        assert_eq!(p.path_and_query, "/");
+
+        // Tanpa path -> "/" ; port default http 80.
+        let p = parse_http_url("http://example.com").unwrap();
+        assert_eq!(p.port, 80);
+        assert_eq!(p.path_and_query, "/");
+    }
+
+    #[test]
+    fn parse_http_url_rejects_invalid() {
+        assert!(parse_http_url("ftp://x.com/").is_err());
+        assert!(parse_http_url("javascript:alert(1)").is_err());
+        assert!(parse_http_url("").is_err());
+        assert!(parse_http_url("https://").is_err());
+        assert!(parse_http_url("http://example.com:abc/").is_err());
+        assert!(parse_http_url("https://example.com:99999/").is_err());
+    }
+
+    #[test]
+    fn url_host_strips_www() {
+        assert_eq!(
+            url_host("https://www.WhatsApp.com/x"),
+            Some("whatsapp.com".to_string())
+        );
+        assert_eq!(
+            url_host("http://sub.example.com/"),
+            Some("sub.example.com".to_string())
+        );
+        assert_eq!(url_host("ftp://x.com"), None);
+        assert_eq!(url_host("bukan url"), None);
+    }
+
+    #[test]
+    fn valid_skill_name_rules() {
+        assert!(valid_skill_name("my-skill v1.2"));
+        assert!(valid_skill_name("skill_1"));
+        assert!(!valid_skill_name(""));
+        assert!(!valid_skill_name("a/b"));
+        assert!(!valid_skill_name("a\\b"));
+        assert!(!valid_skill_name("a..b"));
+        assert!(!valid_skill_name("café"));
+        assert!(valid_skill_name(&"x".repeat(80)));
+        assert!(!valid_skill_name(&"x".repeat(81)));
+    }
+
+    #[test]
+    fn extract_order_keys_variants() {
+        assert!(extract_order_keys("bukan json").is_empty());
+        assert!(extract_order_keys("{}").is_empty());
+        assert!(extract_order_keys("{\"orders\":[]}").is_empty());
+
+        let keys = extract_order_keys(
+            "{\"orders\":[{\"orderId\":\"INV-1\",\"buyer\":\"Budi\",\"total\":\"Rp 50000\",\"text\":\"x\"}]}",
+        );
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, "INV-1");
+        assert_eq!(keys[0].1, "INV-1 Budi Rp 50000");
+
+        // Tanpa orderId: kunci + ringkasan dari teks.
+        let keys = extract_order_keys(
+            "{\"orders\":[{\"text\":\"pesanan kopi susu\"}]}",
+        );
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, "pesanan kopi susu");
+        assert_eq!(keys[0].1, "pesanan kopi susu");
+
+        // Tanpa orderId dan tanpa teks: dilewati.
+        let keys = extract_order_keys("{\"orders\":[{\"buyer\":\"Budi\"}]}");
+        assert!(keys.is_empty());
+
+        // Teks panjang: kunci dipotong 80 karakter, ringkasan 100.
+        let long = "a".repeat(150);
+        let keys =
+            extract_order_keys(&format!("{{\"orders\":[{{\"text\":\"{long}\"}}]}}"));
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0.chars().count(), 80);
+        assert_eq!(keys[0].1.chars().count(), 100);
+    }
+}
