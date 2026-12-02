@@ -23,6 +23,10 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
+        with:
+          # Default action memuat paket `tools` yang sudah tidak ada di
+          # repositori SDK (sdkmanager exit 1) — cukup platform-tools.
+          packages: platform-tools
       - name: Install Android SDK packages (NDK, API 37)
         run: |
           sdkmanager "platforms;android-37" "build-tools;37.0.0" "ndk;27.2.12479018"
