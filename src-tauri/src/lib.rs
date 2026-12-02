@@ -561,7 +561,7 @@ fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Win
             } else {
                 let _ = wv.show();
             }
-        } else if split && !picking && !drawer && !ai && Some(label) == companion.as_deref() {
+        } else if split && !picking && !drawer && Some(label) == companion.as_deref() {
             // Below the UI's companion header strip (v0.9.1):
             // the strip owns the top COMPANION_STRIP_H px of
             // the right pane, so the webview starts lower and
