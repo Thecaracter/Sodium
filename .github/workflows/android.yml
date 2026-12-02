@@ -29,7 +29,14 @@ jobs:
           packages: platform-tools
       - name: Install Android SDK packages (NDK, API 37)
         run: |
-          sdkmanager "platforms;android-37" "build-tools;37.0.0" "ndk;27.2.12479018"
+          # Sejak API 37, paket platform memakai minor version:
+          # `platforms;android-37.0` (bukan `platforms;android-37`).
+          # AGP 9.x dengan `compileSdk = 37` tetap mencari folder
+          # `platforms/android-37`, jadi buat symlink bila perlu.
+          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.2.12479018"
+          if [ -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
       - run: npm install
       - name: Build Android debug APK (aarch64)
