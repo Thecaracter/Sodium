@@ -18,22 +18,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Memori agent semantik (2026-12-02): rusqlite (SQLite ter-bundle; build
-# bawaannya mengaktifkan FTS5) + fastembed (ONNX Runtime, model
-# all-MiniLM-L6-v2 quantized ~23 MB, diunduh sekali saat pertama
-# dipakai) + sha2 (cek SHA-256 file model).
+# bawaannya mengaktifkan FTS5). fastembed + sha2 hanya di desktop (lihat
+# bagian not(android) di bawah).
 # Cargo.lock TIDAK bisa diregenerasi di sini (tidak ada toolchain Rust
 # di VM ini); jalankan `cargo check` / CI setelah PR ini untuk
 # mengunci versi crate baru. Build juga butuh internet karena `ort`
 # (dependensi fastembed) mengunduh binari ONNX Runtime saat build.
 rusqlite = { version = "0.32", features = ["bundled"] }
-# Spike Android: fastembed default = ["ort-download-binaries",
-# "hf-hub-native-tls"] — native-tls menarik reqwest default-tls ->
-# openssl-sys, dan di Android tidak ada OpenSSL untuk di-link
-# (build aarch64 gagal di openssl-sys). Ganti ke rustls-tls
-# (murni Rust, tanpa OpenSSL); unduhan model tetap jalan via
-# hf-hub + ureq. Tidak ada crate baru.
-fastembed = { version = "4", default-features = false, features = ["ort-download-binaries", "hf-hub-rustls-tls"] }
-sha2 = "0.10"
 
 # Spike Android (2026-12-02): rfd + kedua plugin ini hanya ada di
 # desktop (tidak ada tray / global shortcut / file picker di Android),
@@ -42,6 +33,19 @@ sha2 = "0.10"
 rfd = "0.15"
 tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
+
+# Memori agent semantik — embedding ONNX hanya di desktop:
+# ort-sys 2.0.0-rc.9 (via fastembed 4) tidak menyediakan binari prebuilt
+# untuk aarch64-linux-android ("downloaded binaries not available..."),
+# jadi fastembed + sha2 (cek hash file model) tidak di-compile di Android.
+# Di Android recall memori tetap jalan via FTS5/kata kunci (agent.rs).
+# fastembed default = ["ort-download-binaries", "hf-hub-native-tls"] —
+# native-tls menarik reqwest default-tls -> openssl-sys, dan di Android
+# tidak ada OpenSSL untuk di-link (build aarch64 gagal di openssl-sys).
+# Ganti ke rustls-tls (murni Rust, tanpa OpenSSL); unduhan model tetap
+# jalan via hf-hub + ureq. Tidak ada crate baru.
+fastembed = { version = "4", default-features = false, features = ["ort-download-binaries", "hf-hub-rustls-tls"] }
+sha2 = "0.10"
 
 # Spike Android: HTTP agent di non-Windows. Versi Windows tetap
 # WinHTTP; di Android/macOS/Linux http_request memakai reqwest
