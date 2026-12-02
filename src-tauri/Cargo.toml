@@ -26,7 +26,13 @@ serde_json = "1"
 # mengunci versi crate baru. Build juga butuh internet karena `ort`
 # (dependensi fastembed) mengunduh binari ONNX Runtime saat build.
 rusqlite = { version = "0.32", features = ["bundled"] }
-fastembed = "4"
+# Spike Android: fastembed default = ["ort-download-binaries",
+# "hf-hub-native-tls"] — native-tls menarik reqwest default-tls ->
+# openssl-sys, dan di Android tidak ada OpenSSL untuk di-link
+# (build aarch64 gagal di openssl-sys). Ganti ke rustls-tls
+# (murni Rust, tanpa OpenSSL); unduhan model tetap jalan via
+# hf-hub + ureq. Tidak ada crate baru.
+fastembed = { version = "4", default-features = false, features = ["ort-download-binaries", "hf-hub-rustls-tls"] }
 sha2 = "0.10"
 
 # Spike Android (2026-12-02): rfd + kedua plugin ini hanya ada di
