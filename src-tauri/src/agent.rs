@@ -568,7 +568,7 @@ fn embed_query(model: &Mutex<fastembed::TextEmbedding>, query: &str) -> Option<V
     guard
         .embed(vec![format!("query: {query}")], None)
         .ok()
-        .and_then(|mut v| v.into_iter().next())
+        .and_then(|v| v.into_iter().next())
 }
 
 /// Isi embedding untuk memori yang masih NULL (maks 20 per panggilan).
@@ -2414,7 +2414,7 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
             // saat pertama jalan — vektor diisi belakangan via backfill).
             let embedding: Option<Vec<u8>> = get_embedder(app)
                 .and_then(|m| embed_texts(&m, std::slice::from_ref(&text)))
-                .and_then(|mut v| v.into_iter().next())
+                .and_then(|v| v.into_iter().next())
                 .map(|v| vec_to_blob(&v));
             let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
             let now = now_ms();
