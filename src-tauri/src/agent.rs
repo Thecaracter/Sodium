@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
+#[cfg(not(target_os = "android"))]
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -233,8 +235,22 @@ fn save_history_to_disk(app: &AppHandle, history: &[AgentMessage]) {
 //   belakangan (backfill) begitu model tersedia.
 // ============================================================================
 
+/// Spike Android: embedding ONNX (fastembed/ort) hanya tersedia di
+/// desktop. ort-sys 2.0.0-rc.9 tidak menyediakan binari prebuilt untuk
+/// aarch64-linux-android ("downloaded binaries not available for target
+/// aarch64-linux-android"), jadi di Android `get_embedder` selalu None:
+/// recall tetap jalan via FTS5/kata kunci dan memori baru tersimpan tanpa
+/// vektor (di-backfill begitu model tersedia di desktop). `Embedder` di
+/// bawah menjaga call site tetap sama di kedua target.
+#[cfg(not(target_os = "android"))]
+type Embedder = fastembed::TextEmbedding;
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+struct Embedder;
+
 /// Model embedding default. Ganti satu fungsi ini untuk ganti model
 /// (lihat catatan di atas; MultilingualE5Small juga 384-dim).
+#[cfg(not(target_os = "android"))]
 fn embed_model() -> fastembed::EmbeddingModel {
     fastembed::EmbeddingModel::AllMiniLML6V2Q
 }
@@ -250,11 +266,12 @@ const W_VEC: f32 = 0.5;
 /// Bonus importance (1..=3) pada skor gabungan.
 const W_IMPORTANCE: f32 = 0.05;
 /// Berapa memori tanpa embedding yang di-backfill per panggilan recall.
+#[cfg(not(target_os = "android"))]
 const BACKFILL_BATCH: usize = 20;
 
 /// Embedder dipakai ulang selama proses berjalan (sekali init, lalu cache).
-static EMBEDDER: OnceLock<Mutex<Option<Arc<Mutex<fastembed::TextEmbedding>>>>> =
-    OnceLock::new();
+#[cfg(not(target_os = "android"))]
+static EMBEDDER: OnceLock<Mutex<Option<Arc<Mutex<Embedder>>>>> = OnceLock::new();
 
 fn memory_db_path(app: &AppHandle) -> Option<std::path::PathBuf> {
     app.path()
@@ -263,6 +280,7 @@ fn memory_db_path(app: &AppHandle) -> Option<std::path::PathBuf> {
         .map(|d| d.join("agent_memory.sqlite"))
 }
 
+#[cfg(not(target_os = "android"))]
 fn embedding_cache_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
     app.path()
         .app_data_dir()
@@ -410,6 +428,7 @@ fn memory_words(s: &str) -> Vec<String> {
 }
 
 /// Cari file model ONNX terkuantisasi di bawah cache dir (layout hf-hub).
+#[cfg(not(target_os = "android"))]
 fn find_model_onnx(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -432,6 +451,7 @@ fn find_model_onnx(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "android"))]
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -442,6 +462,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+#[cfg(not(target_os = "android"))]
 fn sha256_hex(path: &std::path::Path) -> Option<String> {
     use sha2::Digest;
     let mut f = std::fs::File::open(path).ok()?;
@@ -464,6 +485,7 @@ fn sha256_hex(path: &std::path::Path) -> Option<String> {
 /// - Ada file tanpa sidecar -> tulis sidecar (pin hash unduhan pertama;
 ///   integritas unduhan itu sendiri sudah diverifikasi fastembed/hf-hub).
 /// - Ada file + sidecar tidak cocok -> hapus file (diunduh ulang saat init).
+#[cfg(not(target_os = "android"))]
 fn verify_embedding_cache(dir: &std::path::Path) -> Result<(), String> {
     let Some(model) = find_model_onnx(dir) else {
         return Ok(());
@@ -488,9 +510,8 @@ fn verify_embedding_cache(dir: &std::path::Path) -> Result<(), String> {
 /// Muat embedder (diunduh sekali dari Hugging Face saat pertama dipakai,
 /// lalu dari cache). Mengembalikan None kalau model tidak bisa dimuat
 /// (mis. offline) — pemanggil harus lanjut tanpa vektor, bukan gagal.
-fn get_embedder(
-    app: &AppHandle,
-) -> Option<Arc<Mutex<fastembed::TextEmbedding>>> {
+#[cfg(not(target_os = "android"))]
+fn get_embedder(app: &AppHandle) -> Option<Arc<Mutex<Embedder>>> {
     let cell = EMBEDDER.get_or_init(|| Mutex::new(None));
     let mut slot = match cell.lock() {
         Ok(g) => g,
@@ -513,6 +534,13 @@ fn get_embedder(
     let arc = Arc::new(Mutex::new(model));
     *slot = Some(arc.clone());
     Some(arc)
+}
+
+/// Android: belum ada embedding ONNX (lihat catatan di `embed_model`).
+/// Selalu None — pemanggil sudah lanjut tanpa vektor (recall FTS5).
+#[cfg(target_os = "android")]
+fn get_embedder(_app: &AppHandle) -> Option<Arc<Mutex<Embedder>>> {
+    None
 }
 
 fn vec_to_blob(v: &[f32]) -> Vec<u8> {
@@ -553,8 +581,9 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Embed beberapa teks sebagai `passage:` (dokumen). None kalau gagal.
+#[cfg(not(target_os = "android"))]
 fn embed_texts(
-    model: &Mutex<fastembed::TextEmbedding>,
+    model: &Mutex<Embedder>,
     texts: &[String],
 ) -> Option<Vec<Vec<f32>>> {
     let docs: Vec<String> = texts.iter().map(|t| format!("passage: {t}")).collect();
@@ -562,8 +591,18 @@ fn embed_texts(
     guard.embed(docs, None).ok()
 }
 
+/// Android: tanpa embedding ONNX.
+#[cfg(target_os = "android")]
+fn embed_texts(
+    _model: &Mutex<Embedder>,
+    _texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
+    None
+}
+
 /// Embed satu query sebagai `query:`. None kalau gagal.
-fn embed_query(model: &Mutex<fastembed::TextEmbedding>, query: &str) -> Option<Vec<f32>> {
+#[cfg(not(target_os = "android"))]
+fn embed_query(model: &Mutex<Embedder>, query: &str) -> Option<Vec<f32>> {
     let guard = model.lock().ok()?;
     guard
         .embed(vec![format!("query: {query}")], None)
@@ -571,8 +610,15 @@ fn embed_query(model: &Mutex<fastembed::TextEmbedding>, query: &str) -> Option<V
         .and_then(|v| v.into_iter().next())
 }
 
+/// Android: tanpa embedding ONNX.
+#[cfg(target_os = "android")]
+fn embed_query(_model: &Mutex<Embedder>, _query: &str) -> Option<Vec<f32>> {
+    None
+}
+
 /// Isi embedding untuk memori yang masih NULL (maks 20 per panggilan).
-fn backfill_embeddings(db: &MemoryDb, model: &Mutex<fastembed::TextEmbedding>) {
+#[cfg(not(target_os = "android"))]
+fn backfill_embeddings(db: &MemoryDb, model: &Mutex<Embedder>) {
     let mut stmt = match db.conn.prepare(
         "SELECT id, text FROM memories WHERE embedding IS NULL LIMIT ?1",
     ) {
@@ -600,6 +646,10 @@ fn backfill_embeddings(db: &MemoryDb, model: &Mutex<fastembed::TextEmbedding>) {
         );
     }
 }
+
+/// Android: tanpa embedding ONNX (tidak ada yang di-backfill).
+#[cfg(target_os = "android")]
+fn backfill_embeddings(_db: &MemoryDb, _model: &Mutex<Embedder>) {}
 
 /// Rowid memori yang cocok FTS5 (kata kunci). Set kosong kalau FTS
 /// tidak tersedia atau tidak ada kata kunci.
