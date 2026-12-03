@@ -2381,7 +2381,9 @@ fn show_sodium_ui(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(
     let Some(ui_url) = state.ui_url.lock().unwrap().clone() else {
         return Ok(());
     };
-    if wv.url().to_string() == ui_url {
+    // Webview::url returns Result<Url>: an error here just means
+    // "not on the UI" for this comparison.
+    if wv.url().map(|u| u.to_string()).unwrap_or_default() == ui_url {
         return Ok(());
     }
     *state.suppress_restore.lock().unwrap() = true;
@@ -4371,8 +4373,11 @@ pub fn run() {
                     .ok_or("webview UI tidak ditemukan")?;
                 // Record the UI URL for show_sodium_ui (never
                 // hardcoded: the app-URL scheme differs per
-                // platform).
-                *state.ui_url.lock().unwrap() = Some(ui_wv.url().to_string());
+                // platform). url() is fallible — if it errors,
+                // ui_url stays None and show_sodium_ui no-ops.
+                if let Ok(url) = ui_wv.url() {
+                    *state.ui_url.lock().unwrap() = Some(url.to_string());
+                }
                 attach_download_observer(app.handle(), &ui_wv, "sodium-update");
                 (window, ui_wv)
             };
