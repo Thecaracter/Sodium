@@ -6,6 +6,9 @@ name: Test once (temporary)
 
 on:
   workflow_dispatch:
+  # workflow_dispatch via API needs the file on the default branch;
+  # pull_request runs it from this PR's head instead.
+  pull_request:
 
 permissions:
   contents: read
