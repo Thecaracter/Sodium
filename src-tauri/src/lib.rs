@@ -156,6 +156,19 @@ struct AppState {
     /// occupy the service area at a time: this one. The rest are
     /// parked off-screen (see park_webview).
     active: Mutex<Option<String>>,
+    /// URL of Sodium's own UI page (Android single-webview,
+    /// v0.17.0-android.1): recorded in setup() from the main
+    /// webview, so show_sodium_ui can navigate back to it.
+    /// Never hardcoded: the app-URL scheme differs per platform
+    /// (tauri://localhost on macOS/Linux, http://tauri.localhost
+    /// on Windows, Android's own variant).
+    ui_url: Mutex<Option<String>>,
+    /// True while the next UI boot must skip the session restore:
+    /// set by show_sodium_ui before navigating back, consumed by
+    /// the UI via consume_suppress_restore. Without it the UI
+    /// reload on navigation back would immediately re-open the
+    /// last service (restoreSession runs on every boot).
+    suppress_restore: Mutex<bool>,
     /// Whether the link popup is currently open over the active service.
     link_open: Mutex<bool>,
     /// Split view (v0.9.0): whether split mode is on. The layout
@@ -2232,6 +2245,35 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Android single-webview switch (v0.17.0-android.1): Tauri mobile
+/// has no child webviews, so the MAIN webview (UI_LABEL == "main",
+/// the only webview) navigates to the service URL. The UI returns
+/// via show_sodium_ui (floating button / Android Back). No zoom,
+/// bridge, split or layout applies — there is no service webview
+/// to zoom, attach or lay out. MRU + active bookkeeping mirror
+/// desktop so alive_services / eviction / reload keep working.
+#[cfg(target_os = "android")]
+fn switch_service_android(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    label: &str,
+    url: &str,
+) -> Result<(), String> {
+    let parsed = tauri::Url::parse(url).map_err(|e| e.to_string())?;
+    let wv = app
+        .get_webview(UI_LABEL)
+        .ok_or("webview utama tidak ditemukan")?;
+    wv.navigate(parsed).map_err(|e| e.to_string())?;
+    *state.active.lock().unwrap() = Some(label.to_string());
+    {
+        let mut mru = state.alive_mru.lock().unwrap();
+        mru.retain(|l| l != label);
+        mru.insert(0, label.to_string());
+    }
+    evict_over_limit(app, state);
+    Ok(())
+}
+
 /// Switch to a service. Over the "Hidup bareng" limit, the
 /// least-recently-used non-pinned webview is destroyed (sessions
 /// survive in its on-disk profile). Async on purpose: creating a
@@ -2252,6 +2294,13 @@ async fn switch_service(
         return Err("invalid service url".into());
     }
     let label = label_for(&id);
+    // Android single-webview (v0.17.0-android.1): navigate the
+    // main webview to the service instead of creating a service
+    // webview (there are none on mobile).
+    #[cfg(target_os = "android")]
+    {
+        return switch_service_android(&app, &state, &label, &url);
+    }
     let window = state
         .main_window
         .lock()
@@ -2305,6 +2354,50 @@ async fn switch_service(
 
     evict_over_limit(&app, &state);
     Ok(())
+}
+
+/// Whether this build runs on Android (v0.17.0-android.1). The UI
+/// branches on it; never detect mobile from the user-agent — the
+/// Android webview carries a desktop UA (see setup()).
+#[tauri::command]
+fn is_mobile() -> bool {
+    cfg!(target_os = "android")
+}
+
+/// Navigate the single Android webview back to Sodium's own UI.
+/// On Android the main webview IS the UI (UI_LABEL == "main"):
+/// opening a service navigates that same webview away, so
+/// returning means navigating back to the recorded UI URL.
+/// Sets suppress_restore BEFORE navigating: the UI reloads on
+/// navigation, and without suppression its boot restore would
+/// immediately navigate right back to the last service. A
+/// no-op when already on the UI (or on desktop, where ui_url
+/// is never recorded).
+#[tauri::command]
+fn show_sodium_ui(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let Some(wv) = app.get_webview(UI_LABEL) else {
+        return Ok(());
+    };
+    let Some(ui_url) = state.ui_url.lock().unwrap().clone() else {
+        return Ok(());
+    };
+    if wv.url().to_string() == ui_url {
+        return Ok(());
+    }
+    *state.suppress_restore.lock().unwrap() = true;
+    let parsed = tauri::Url::parse(&ui_url).map_err(|e| e.to_string())?;
+    wv.navigate(parsed).map_err(|e| e.to_string())
+}
+
+/// Consume the suppress_restore flag set by show_sodium_ui:
+/// returns its value, then resets it to false. The UI reads
+/// this once at boot, before the session restore.
+#[tauri::command]
+fn consume_suppress_restore(state: State<'_, AppState>) -> bool {
+    let mut flag = state.suppress_restore.lock().unwrap();
+    let v = *flag;
+    *flag = false;
+    v
 }
 
 /// Destroy least-recently-used non-pinned webviews while more of
@@ -3108,6 +3201,20 @@ fn alive_services(state: State<'_, AppState>) -> Vec<String> {
 /// otherwise needs a service round-trip to recover).
 #[tauri::command]
 fn reload_service(app: tauri::AppHandle, state: State<'_, AppState>) {
+    // Android single-webview (v0.17.0-android.1): there is no
+    // "service-<id>" webview — the service page lives in the
+    // main webview itself. Reload it only while a service is
+    // the active one (otherwise the UI page would reload and
+    // its boot restore would re-open the last service).
+    #[cfg(target_os = "android")]
+    {
+        if state.active.lock().unwrap().is_some() {
+            if let Some(wv) = app.get_webview(UI_LABEL) {
+                let _ = wv.reload();
+            }
+        }
+        return;
+    }
     let active = state.active.lock().unwrap().clone();
     if let Some(label) = active {
         if let Some(wv) = app.get_webview(&label) {
@@ -3434,9 +3541,122 @@ pub(crate) fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android")))]
 pub(crate) fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     Err("DPAPI hanya tersedia di Windows.".to_string())
+}
+
+/// Android secret store (v0.17.0-android.1): DPAPI does not exist
+/// on Android, so dpapi_protect/dpapi_unprotect are backed by
+/// AES-256-GCM with a 32-byte master key in `sodium.key` under the
+/// app's private data dir (mode 0600, Android app sandbox). The
+/// same two functions back BOTH the PIN lock and the agent secrets
+/// (agent.rs), so neither caller changes. Never store secrets
+/// plaintext; never store the master key in config.json.
+/// Weaker than Android Keystore by design: the key is a file, not
+/// hardware-bound (see the Settings note + PR body). Windows Hello
+/// stays unavailable; idle auto-lock never fires (system_idle
+/// returns 0 off Windows).
+///
+/// The pure helpers below are NOT platform-gated, so they are
+/// unit-tested on Windows via `cargo test --lib` (see tests).
+/// Blob layout: [0x01 version][12-byte random nonce][ciphertext +
+/// 16-byte GCM tag]. Per-operation key: SHA256(master || entropy),
+/// entropy = PIN bytes for the lock, None for Hello/agent secrets.
+#[cfg(target_os = "android")]
+static ANDROID_KEY_DIR: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn android_key_path() -> Result<std::path::PathBuf, String> {
+    let dir = ANDROID_KEY_DIR
+        .get()
+        .ok_or("Kunci master Android belum diinisialisasi.")?;
+    Ok(dir.join("sodium.key"))
+}
+
+/// Load the master key, minting + storing a fresh random one on
+/// first use. A damaged key file is replaced (old blobs become
+/// undecryptable — same as a lost DPAPI profile on Windows; the
+/// lock can be reset from Settings).
+#[cfg(target_os = "android")]
+fn android_master_key() -> Result<[u8; 32], String> {
+    let path = android_key_path()?;
+    if let Ok(bytes) = std::fs::read(&path) {
+        if bytes.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            return Ok(key);
+        }
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, key).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
+/// Per-operation key: SHA256(master || entropy).
+#[allow(dead_code)]
+fn derive_key(master: &[u8; 32], entropy: Option<&[u8]>) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(master);
+    if let Some(e) = entropy {
+        h.update(e);
+    }
+    h.finalize().into()
+}
+
+/// AES-256-GCM encrypt to the [0x01][nonce][ciphertext+tag] blob.
+#[allow(dead_code)]
+fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit},
+        Aes256Gcm, Nonce,
+    };
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::fill(&mut nonce_bytes).map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(1 + 12 + ct.len());
+    out.push(0x01);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// AES-256-GCM decrypt; any tampering (or a wrong key/entropy)
+/// fails the GCM tag check instead of returning garbage.
+#[allow(dead_code)]
+fn decrypt(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, String> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit},
+        Aes256Gcm, Nonce,
+    };
+    if blob.len() < 1 + 12 + 16 || blob[0] != 0x01 {
+        return Err("Blob secret Android tidak dikenal.".to_string());
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
+    cipher
+        .decrypt(Nonce::from_slice(&blob[1..13]), &blob[13..])
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let master = android_master_key()?;
+    let key = derive_key(&master, entropy);
+    encrypt(&key, data)
 }
 
 /// Trial decryption is the PIN check: DPAPI integrity makes a
@@ -3476,9 +3696,16 @@ pub(crate) fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android")))]
 pub(crate) fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
     Err("DPAPI hanya tersedia di Windows.".to_string())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let master = android_master_key()?;
+    let key = derive_key(&master, entropy);
+    decrypt(&key, blob)
 }
 
 /// The lock token: 32 bytes from the Windows cryptographic
@@ -3496,9 +3723,14 @@ pub(crate) fn random_token() -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// The lock token off Windows: 32 bytes from the OS RNG via
+/// getrandom 0.3 (Linux/macOS/Windows/Android). The old stub
+/// errored here, so lock_setup could never succeed on Android.
 #[cfg(not(windows))]
 pub(crate) fn random_token() -> Result<Vec<u8>, String> {
-    Err("RNG sistem hanya tersedia di Windows.".to_string())
+    let mut buf = vec![0u8; 32];
+    getrandom::fill(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
 fn valid_pin(pin: &str) -> bool {
@@ -4001,6 +4233,20 @@ fn copy_file_to_clipboard(_path: String) -> Result<(), String> {
     Err("Salin file ke clipboard hanya tersedia di Windows.".to_string())
 }
 
+/// Floating "‹ Sodium" back button (Android single-webview,
+/// v0.17.0-android.1): injected as an initialization script on
+/// the main webview, so it runs on every navigation — including
+/// remote service pages. Guards: never runs on Sodium's own UI
+/// (tauri.localhost / tauri: scheme) or non-http(s) pages;
+/// idempotent (skips when #sodium-mobile-back already exists);
+/// waits for document.body. Click invokes show_sodium_ui (allowed
+/// from remote origins by capabilities/mobile-remote.json) with a
+/// history.back() fallback when the invoke fails or is denied.
+/// Limitation: on pages with a strict CSP the button may render
+/// unstyled but stays clickable; the Android Back button is the
+/// backup path home.
+const MOBILE_BACK_BUTTON_SCRIPT: &str = r##"(function(){var h=location.hostname,p=location.protocol,href=location.href;if(p!=="http:"&&p!=="https:")return;if(h==="tauri.localhost"||p==="tauri:"||href.indexOf("http://tauri.localhost")===0||href.indexOf("https://tauri.localhost")===0||href.indexOf("tauri://localhost")===0)return;function addBtn(){if(document.getElementById("sodium-mobile-back"))return;if(!document.body)return;var b=document.createElement("button");b.id="sodium-mobile-back";b.type="button";b.textContent="‹ Sodium";b.setAttribute("style","position:fixed;left:12px;bottom:12px;z-index:2147483647;min-width:48px;min-height:48px;padding:0 16px;border-radius:24px;border:1px solid #2c2e36;background:#f5c518;color:#14161a;font:600 15px system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.5);cursor:pointer;");b.addEventListener("click",function(){try{if(window.__TAURI__&&window.__TAURI__.core&&window.__TAURI__.core.invoke){window.__TAURI__.core.invoke("show_sodium_ui").catch(function(){history.back();});}else{history.back();}}catch(e){history.back();}});document.body.appendChild(b);}if(document.body)addBtn();else document.addEventListener("DOMContentLoaded",addBtn);})();"##;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -4102,6 +4348,15 @@ pub fn run() {
                     "main",
                     WebviewUrl::App("index.html".into()),
                 )
+                // Desktop UA for service pages (v0.17.0-android.1):
+                // one webview = one UA, so every service the main
+                // webview navigates to gets the desktop site
+                // instead of the mobile one. JS must NOT detect
+                // mobile from the UA — it uses is_mobile.
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+                // Floating back button on remote service pages
+                // (see MOBILE_BACK_BUTTON_SCRIPT).
+                .initialization_script(MOBILE_BACK_BUTTON_SCRIPT)
                 .on_download(make_download_handler(
                     app.handle().clone(),
                     state.download_dir.clone(),
@@ -4114,6 +4369,10 @@ pub fn run() {
                 let ui_wv = app
                     .get_webview(UI_LABEL)
                     .ok_or("webview UI tidak ditemukan")?;
+                // Record the UI URL for show_sodium_ui (never
+                // hardcoded: the app-URL scheme differs per
+                // platform).
+                *state.ui_url.lock().unwrap() = Some(ui_wv.url().to_string());
                 attach_download_observer(app.handle(), &ui_wv, "sodium-update");
                 (window, ui_wv)
             };
@@ -4145,6 +4404,13 @@ pub fn run() {
                     .tray_ok
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            // Android secret store (v0.17.0-android.1): seed the
+            // master-key directory now, before any lock/agent
+            // command can run (dpapi_* read it via OnceLock).
+            #[cfg(target_os = "android")]
+            if let Ok(dir) = app.path().app_data_dir() {
+                let _ = ANDROID_KEY_DIR.set(dir);
+            }
             // App lock (v0.15.0): seed the in-memory configured
             // flag from the credential store (the tray menu's
             // Kunci Sodium item and the idle watcher read it),
@@ -4168,6 +4434,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             switch_service,
+            is_mobile,
+            show_sodium_ui,
+            consume_suppress_restore,
             start_service_hidden,
             set_services_visible,
             set_drawer_open,
@@ -4346,7 +4615,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_unread, valid_id, valid_url};
+    use super::{decrypt, derive_key, encrypt, parse_unread, valid_id, valid_url};
 
     #[test]
     fn unread_from_titles() {
@@ -4380,5 +4649,62 @@ mod tests {
         assert!(!valid_url("javascript:alert(1)"));
         assert!(!valid_url("ftp://example.com"));
         assert!(!valid_url(""));
+    }
+
+    // Android secret store (v0.17.0-android.1): the pure
+    // derive_key/encrypt/decrypt helpers are platform-free so
+    // they run here on Windows CI too.
+    #[test]
+    fn android_secret_roundtrip() {
+        let master = [7u8; 32];
+        let key = derive_key(&master, Some(b"1234"));
+        let blob = encrypt(&key, b"token-rahasia-32-byte").unwrap();
+        // [0x01 version][12-byte nonce][ciphertext + 16-byte tag].
+        assert_eq!(blob[0], 0x01);
+        assert_eq!(blob.len(), 1 + 12 + 20 + 16);
+        assert_eq!(decrypt(&key, &blob).unwrap(), b"token-rahasia-32-byte");
+        // No entropy (Hello / agent secrets) round-trips too.
+        let key_none = derive_key(&master, None);
+        let blob_none = encrypt(&key_none, b"agent-secret").unwrap();
+        assert_eq!(decrypt(&key_none, &blob_none).unwrap(), b"agent-secret");
+    }
+
+    #[test]
+    fn android_secret_tamper_fails() {
+        let master = [7u8; 32];
+        let key = derive_key(&master, Some(b"1234"));
+        let mut blob = encrypt(&key, b"token-rahasia").unwrap();
+        // Flip a ciphertext byte: the GCM tag must reject it.
+        let last = blob.len() - 1;
+        blob[last] ^= 0x01;
+        assert!(decrypt(&key, &blob).is_err());
+        // Flip a nonce byte: same story.
+        let mut blob2 = encrypt(&key, b"token-rahasia").unwrap();
+        blob2[5] ^= 0x01;
+        assert!(decrypt(&key, &blob2).is_err());
+        // Truncated / wrong-version blobs are rejected outright.
+        assert!(decrypt(&key, &blob[..10]).is_err());
+        let mut bad_ver = encrypt(&key, b"x").unwrap();
+        bad_ver[0] = 0x02;
+        assert!(decrypt(&key, &bad_ver).is_err());
+    }
+
+    #[test]
+    fn android_secret_entropy_changes_key() {
+        let master = [7u8; 32];
+        let pin_key = derive_key(&master, Some(b"1234"));
+        let other_pin_key = derive_key(&master, Some(b"4321"));
+        let no_entropy_key = derive_key(&master, None);
+        assert_ne!(pin_key, other_pin_key);
+        assert_ne!(pin_key, no_entropy_key);
+        let blob = encrypt(&pin_key, b"token-rahasia").unwrap();
+        // A different PIN (or no entropy) cannot open the blob:
+        // trial decryption is the PIN check.
+        assert!(decrypt(&other_pin_key, &blob).is_err());
+        assert!(decrypt(&no_entropy_key, &blob).is_err());
+        // Same key + plaintext still randomises per call (nonce).
+        let blob2 = encrypt(&pin_key, b"token-rahasia").unwrap();
+        assert_ne!(blob, blob2);
+        assert_eq!(decrypt(&pin_key, &blob2).unwrap(), b"token-rahasia");
     }
 }

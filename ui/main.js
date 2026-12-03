@@ -98,6 +98,10 @@ const unread = new Map();
 let pinned = store.pinned();
 let disabled = store.disabled();
 let activeId = null;
+// Android single-webview (v0.17.0-android.1): true when the app
+// runs on Android — detected via the is_mobile command, never via
+// the user-agent (service pages get a desktop UA on Android).
+let isMobile = false;
 let showNames = localStorage.getItem("sodium.showNames") === "1";
 // Sidebar icon size (40/48/56 px button): a CSS variable the
 // stylesheet reads, so low-resolution screens can shrink the icons.
@@ -1063,6 +1067,9 @@ function render() {
 const pillEl = el("activePill");
 let pillShown = false;
 function positionPill(instant) {
+  // Mobile single-webview: the pill is hidden by CSS (the rail
+  // is a bottom bar), so there is nothing to position.
+  if (isMobile) { pillEl.hidden = true; pillShown = false; return; }
   const active = nav.querySelector(".svc.active");
   if (!active) { pillEl.hidden = true; pillShown = false; return; }
   const sb = el("sidebar").getBoundingClientRect();
@@ -1114,7 +1121,8 @@ async function switchTo(s) {
   // the companion. Both webviews already exist, so this goes
   // through split_swap, never switch_service (which would park
   // the old main and collapse the pair onto one service).
-  if (splitOn && companionId && activeId && s.id === companionId && s.id !== activeId) {
+  // Mobile: split never exists (no service webviews), skip.
+  if (!isMobile && splitOn && companionId && activeId && s.id === companionId && s.id !== activeId) {
     const prevMainId = activeId;
     try { await invoke("split_swap"); } catch { return; }
     splitPicking = false;
@@ -1133,6 +1141,15 @@ async function switchTo(s) {
   noteRecentUse(s.id);
   el("activeName").textContent = s.name;
   el("welcome").style.display = "none";
+  if (isMobile) {
+    // Single-webview: the main webview navigates away to the
+    // service URL, so this page unloads — fire and forget, never
+    // await (the promise cannot resolve after the unload). No
+    // zoom push, no alive check, no permission dialog: none of
+    // them applies without a service webview.
+    invoke("switch_service", { id: s.id, url: s.url }).catch(() => {});
+    return;
+  }
   let openedOk = false;
   try {
     // Push this service's own zoom first: Rust stores it and applies it
@@ -1427,7 +1444,11 @@ async function setServiceDisabled(s, off) {
     if (splitOn && companionId === id) await clearCompanion();
     else if (splitOn && activeId === id) await exitSplit();
     disabled.add(id);
+    const wasActive = activeId === id;
     await invoke("close_webview", { id });
+    // Mobile single-webview: the main webview may still show
+    // the disabled service's page — navigate back to Sodium's UI.
+    if (isMobile && wasActive) invoke("show_sodium_ui").catch(() => {});
     if (activeId === id) {
       activeId = null;
       if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
@@ -1470,6 +1491,7 @@ function duplicateService(srcSvc) {
 async function deleteService(id) {
   // Same split edge cases as disabling: a deleted companion
   // empties the slot; a deleted main service collapses split.
+  const wasActive = activeId === id;
   if (splitOn && companionId === id) await clearCompanion();
   else if (splitOn && activeId === id) await exitSplit();
   services = services.filter(x => x.id !== id);
@@ -1483,6 +1505,9 @@ async function deleteService(id) {
   }
   if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive"); scheduleConfigSave();
   await invoke("close_webview", { id });
+  // Mobile single-webview: the main webview may still show the
+  // deleted service's page — navigate back to Sodium's UI.
+  if (isMobile && wasActive) invoke("show_sodium_ui").catch(() => {});
   render();
 }
 
@@ -2915,8 +2940,10 @@ function renderDownloads() {
     name.textContent = d.name;
     // The name opens the file whenever the file is actually
     // there — any status (a failed row's partial file counts);
-    // a missing file's name stays plain text.
-    const canOpen = !!d.path && !missing;
+    // a missing file's name stays plain text. Mobile: no file
+    // opener exists on Android (open_file is Windows-only), so
+    // the name never becomes a link there.
+    const canOpen = !!d.path && !missing && !isMobile;
     if (canOpen) {
       name.classList.add("dlNameLink");
       name.title = "Buka file";
@@ -2943,7 +2970,9 @@ function renderDownloads() {
     info.append(name, meta);
     const acts = document.createElement("div");
     acts.className = "dlActs";
-    if ((status === "completed" && !missing) || (status === "failed" && d.path && !missing)) {
+    // Mobile: copy-to-clipboard, reveal-in-Explorer and open-file
+    // are all Windows-only — hide them instead of showing errors.
+    if (!isMobile && ((status === "completed" && !missing) || (status === "failed" && d.path && !missing))) {
       acts.appendChild(dlIconBtn("copy", "", "Salin file (tinggal Ctrl+V di WhatsApp)", async () => {
         try {
           await invoke("copy_file_to_clipboard", { path: d.path });
@@ -5599,6 +5628,21 @@ el("linkPrint").addEventListener("click", () => {
 // the last session restored.
 init();
 async function init() {
+  // Mobile detection FIRST, before the first render() below:
+  // every mobile branch in this file reads isMobile. Never via
+  // the user-agent — service pages get a desktop UA on Android.
+  try { isMobile = await invoke("is_mobile"); } catch { isMobile = false; }
+  if (isMobile) document.body.classList.add("mobile");
+  // Android secret note (Settings → Keamanan): mobile only.
+  el("lockAndroidNote").hidden = !isMobile;
+  // Returning from a service page reloads the UI (single-webview):
+  // show_sodium_ui sets this flag so the boot restore below does
+  // not immediately navigate back to the last service. Consumed
+  // once here; restoreSession (or its deferred run on unlock)
+  // checks the local copy.
+  let suppressRestore = false;
+  try { suppressRestore = await invoke("consume_suppress_restore"); } catch { suppressRestore = false; }
+
   await applyConfigFromRust();
 
   // Split gate, asked once up front; Rust recomputes it on
@@ -5652,8 +5696,9 @@ async function init() {
 
   // Pinned services start hidden so their notifications work from
   // boot; the visible restore below reuses the webview if the
-  // restored service is the pinned one.
-  for (const id of pinned) {
+  // restored service is the pinned one. Mobile: skipped — there
+  // are no service webviews on Android to start hidden.
+  if (!isMobile) for (const id of pinned) {
     const s = services.find(x => x.id === id);
     if (s && !disabled.has(id)) {
       try { await invoke("start_service_hidden", { id: s.id, url: s.url }); } catch {}
@@ -5667,6 +5712,9 @@ async function init() {
   // runs on unlock (pinned services above still start hidden —
   // they are parked, never shown, while locked).
   const restoreSession = async () => {
+    // Back from a service page (show_sodium_ui): land on the
+    // welcome screen instead of re-opening the last service.
+    if (suppressRestore) return;
     if (!localStorage.getItem("sodium.onboarded")) {
       openPicker();
     } else {
@@ -5681,7 +5729,8 @@ async function init() {
       // restores the same companion). enterSplit additionally
       // checks the gate right now and that the stored
       // companion is still usable next to the restored main.
-      if (localStorage.getItem("sodium.splitOn") === "1") await enterSplit();
+      // Mobile: split never exists — ignore the flag.
+      if (!isMobile && localStorage.getItem("sodium.splitOn") === "1") await enterSplit();
     }
   };
   if (appLocked) deferredRestore = restoreSession;

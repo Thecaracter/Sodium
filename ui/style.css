@@ -566,3 +566,30 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .agentCodeCopy:hover{background:var(--hover);border-color:var(--accent);color:var(--accent)}
 .agentCode{margin:0;padding:8px 10px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--text);user-select:text}
 
+
+/* Mobile single-webview — Android (v0.17.0-android.1). Everything
+   below is scoped to body.mobile; no desktop rule above changes.
+   The sidebar becomes a bottom bar (the only webview navigates to
+   service pages, so the rail must stay reachable by thumb), the
+   split/zoom/keyboard-hint chrome disappears (no split view, no
+   service webview to zoom, no keyboard), and panels go (near)
+   full-screen so they are usable on a small screen. */
+body.mobile #sidebar{position:fixed;left:0;right:0;top:auto;bottom:0;width:100%;height:64px;flex-direction:row;align-items:center;padding:0 8px;gap:8px}
+body.mobile #services{flex-direction:row;overflow-x:auto;overflow-y:hidden;flex:1;gap:8px}
+body.mobile .svc{min-width:48px;min-height:48px;flex:none}
+body.mobile #addBtn,body.mobile #settingsBtn{min-width:48px;min-height:48px;flex:none}
+body.mobile #activePill{display:none}
+body.mobile #topbar{left:0;overflow-x:auto}
+body.mobile #linkBar{left:0;right:0}
+body.mobile #welcome{margin-left:0;padding-bottom:76px}
+body.mobile #scrim{left:0;top:44px}
+body.mobile #splitBtn,body.mobile #splitDivider,body.mobile #companionBar,body.mobile #splitPicker,body.mobile #activePill,body.mobile .zoomCtl,body.mobile .welcomeHint{display:none}
+body.mobile #lockAutoRow{display:none}
+body.mobile #exportBtn,body.mobile #importBtn{display:none}
+body.mobile .picker:not(#ctxPanel){left:0;top:44px;transform:none;width:100vw;max-height:calc(100dvh - 44px);border-radius:0}
+body.mobile .picker:not(#ctxPanel):not([hidden]){animation:none}
+body.mobile #ctxPanel{width:min(340px,calc(100vw - 16px))}
+body.mobile .drawer{top:44px;width:100vw;border-left:0}
+body.mobile .toolBtn{min-width:44px;min-height:44px}
+body.mobile .mgAct{width:44px;height:44px}
+body.mobile .popItem{min-height:44px}

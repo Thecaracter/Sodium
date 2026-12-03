@@ -256,7 +256,7 @@
                   <button id="lockChangeBtn" class="btnGhost">Ubah PIN</button>
                   <button id="lockNowBtn" class="btnGhost">Kunci sekarang</button>
                 </div>
-                <label class="mgSetItem"><span>Kunci otomatis saat tidak aktif</span>
+                <label class="mgSetItem" id="lockAutoRow"><span>Kunci otomatis saat tidak aktif</span>
                   <select id="lockAutoSel" aria-label="Kunci otomatis setelah tidak aktif selama">
                     <option value="0">Nonaktif</option>
                     <option value="1">1 menit</option>
@@ -283,6 +283,7 @@
                 </div>
               </div>
               <p class="muted lockNote">Kunci aplikasi menghalangi orang yang menatap layar: saat terkunci, layanan disembunyikan dan pemberitahuan Windows dibisukan, tetapi layanan tetap berjalan di latar. Ini bukan enkripsi — sesi login tiap layanan tersimpan di folder profil di perangkat ini dan tetap bisa dibaca siapa pun yang punya akses ke berkas PC. PIN tidak pernah disimpan: yang tersimpan hanya token acak yang terenkripsi dengan PIN Anda. Bila PIN lupa dan Windows Hello tidak aktif, kunci hanya bisa diatur ulang dengan menghapusnya dari berkas config.json (sesi login tidak hilang).</p>
+              <p class="setHelp" id="lockAndroidNote" hidden>Di Android, kunci disimpan terenkripsi AES-256-GCM dengan kunci di folder data privat aplikasi. Ini lebih lemah daripada Android Keystore — kunci tidak terikat hardware. Bila PIN lupa di Android, satu-satunya jalan adalah hapus data aplikasi di Pengaturan Android — sesi login semua layanan ikut hilang.</p>
             </div>
           </div>
         </section>
