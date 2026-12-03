@@ -1,1 +1,1 @@
-{"$schema":"../gen/schemas/desktop-schema.json","description":"Tombol kembali ke UI di halaman layanan (Android): hanya show_sodium_ui","identifier":"mobile-remote","permissions":["allow-show-sodium-ui"],"remote":{"urls":["https://*"]},"windows":["main"]}
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Tombol kembali ke UI + bridge unread di halaman layanan (Android): hanya show_sodium_ui dan report_unread","identifier":"mobile-remote","permissions":["allow-show-sodium-ui","allow-report-unread"],"remote":{"urls":["https://*"]},"windows":["main"]}

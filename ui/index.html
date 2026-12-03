@@ -285,6 +285,14 @@
               <p class="muted lockNote">Kunci aplikasi menghalangi orang yang menatap layar: saat terkunci, layanan disembunyikan dan pemberitahuan Windows dibisukan, tetapi layanan tetap berjalan di latar. Ini bukan enkripsi — sesi login tiap layanan tersimpan di folder profil di perangkat ini dan tetap bisa dibaca siapa pun yang punya akses ke berkas PC. PIN tidak pernah disimpan: yang tersimpan hanya token acak yang terenkripsi dengan PIN Anda. Bila PIN lupa dan Windows Hello tidak aktif, kunci hanya bisa diatur ulang dengan menghapusnya dari berkas config.json (sesi login tidak hilang).</p>
               <p class="setHelp" id="lockAndroidNote" hidden>Di Android, kunci disimpan terenkripsi AES-256-GCM dengan kunci di folder data privat aplikasi. Ini lebih lemah daripada Android Keystore — kunci tidak terikat hardware. Bila PIN lupa di Android, satu-satunya jalan adalah hapus data aplikasi di Pengaturan Android — sesi login semua layanan ikut hilang.</p>
             </div>
+            <div class="setGroup" id="notifPermRow" hidden>
+              <div class="setLabel">Notifikasi sistem (Android)</div>
+              <p class="setHelp">Pesan belum dibaca tampil sebagai notifikasi sistem saat aplikasi di latar belakang. Status izin: <b id="notifPermState">Tidak diketahui</b></p>
+              <div class="setRow">
+                <button id="notifPermBtn" class="btnGhost">Minta izin notifikasi</button>
+              </div>
+              <p class="setHelp">Bila izin ditolak, ubah di Pengaturan Android &rarr; Aplikasi &rarr; Sodium &rarr; Notifikasi. Badge belum-dibaca tetap tampil tanpa izin ini.</p>
+            </div>
           </div>
         </section>
         <section id="secTampilan" class="setSection" data-section="tampilan" role="tabpanel" aria-labelledby="setTab-tampilan" hidden>

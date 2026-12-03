@@ -72,6 +72,26 @@ jobs:
         # release (unsigned) dan glob upload `**/debug/*.apk` tidak
         # menemukan apa-apa.
         run: npx tauri android build --target aarch64 --debug
+      - name: Verify notification plugin packaged
+        # Bridge layanan (v0.17.0-android.2): the notification
+        # plugin's Kotlin class must be inside the dex — a
+        # missing registration crashes at startup with
+        # ClassNotFoundException — and its POST_NOTIFICATIONS
+        # permission must have merged into the manifest. A build
+        # that compiles is not proof of either.
+        run: |
+          APK=$(ls src-tauri/gen/android/app/build/outputs/apk/**/debug/*.apk | head -n 1)
+          test -n "$APK" || { echo "no APK found"; exit 1; }
+          PLUGIN_FOUND=0
+          for dex in classes.dex classes2.dex classes3.dex; do
+            if unzip -p "$APK" "$dex" 2>/dev/null | strings | grep -q "app/tauri/notification/NotificationPlugin"; then PLUGIN_FOUND=1; fi
+          done
+          [ "$PLUGIN_FOUND" = "1" ] || { echo "NotificationPlugin missing from APK dex"; exit 1; }
+          # The permission lives in the APK's own (binary) manifest
+          # string pool — checking the artifact itself, not an
+          # intermediates path that moves between AGP versions.
+          unzip -p "$APK" AndroidManifest.xml 2>/dev/null | strings | grep -q "android.permission.POST_NOTIFICATIONS" || { echo "POST_NOTIFICATIONS missing from APK manifest"; exit 1; }
+          echo "notification plugin OK: $APK"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -65,6 +65,16 @@ fastembed = { version = "4", default-features = false, features = ["ort-download
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 
+# Bridge layanan Android (v0.17.0-android.2): notifikasi OS dibuat
+# Rust dari kenaikan unread count — WebView Android tidak punya
+# Web Notifications API. Plugin hanya di Android; desktop tidak
+# tersentuh (dan tidak ada paket npm: semua pemanggilan dari Rust).
+# Cargo.lock TIDAK bisa diregenerasi di sini (tidak ada toolchain
+# Rust di VM ini); jalankan `cargo check` / CI setelah PR ini untuk
+# mengunci versi crate baru.
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-notification = "2"
+
 # Media bridge (v0.10.0): the WebView2 host-message receiver is
 # attached through the raw CoreWebView2 object behind Tauri's
 # with_webview. Both crates are already in Cargo.lock as

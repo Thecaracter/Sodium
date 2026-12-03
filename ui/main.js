@@ -141,6 +141,14 @@ function pushNotifPolicy(s) {
   invoke("set_service_notif", { id: s.id, mode: notifModeOf(s) }).catch(() => {});
 }
 
+// A service's display name, pushed to Rust alongside the
+// notification policy (Android bridge, v0.17.0-android.2):
+// the OS notification uses it as its title. Falls back to
+// the id when never pushed.
+function pushServiceName(s) {
+  invoke("set_service_name", { id: s.id, name: s.name || "" }).catch(() => {});
+}
+
 // A service's microphone/camera permission mode (v0.8.8): one
 // shared mode for both kinds, stored and mirrored exactly like
 // the notification mode — Rust's permission handler on the
@@ -1479,6 +1487,7 @@ function duplicateService(srcSvc) {
   services.push(copy);
   store.save(services);
   pushNotifPolicy(copy);
+  pushServiceName(copy);
   pushMediaPolicy(copy);
   render();
   return copy;
@@ -1833,6 +1842,7 @@ el("editSave").addEventListener("click", async () => {
   store.save(services);
   if (wantPin !== pinned.has(s.id)) togglePin(s);
   pushNotifPolicy(s);
+  pushServiceName(s);
   pushMediaPolicy(s);
   render();
 
@@ -3713,6 +3723,29 @@ el("lockHelloToggle").addEventListener("change", async () => {
 });
 el("lockFormSave").addEventListener("click", saveLockForm);
 el("lockFormCancel").addEventListener("click", closeLockForm);
+
+// Android service bridge (v0.17.0-android.2): OS
+// notification permission status + request button, in
+// Settings → Keamanan. Desktop: the row stays hidden and
+// nothing here runs (refreshNotifPermUI hides it when the
+// app is not on Android).
+async function refreshNotifPermUI() {
+  const row = el("notifPermRow");
+  if (!row) return;
+  row.hidden = !isMobile;
+  if (!isMobile) return;
+  let state = "unknown";
+  try { state = await invoke("notif_permission_state"); } catch { state = "unknown"; }
+  el("notifPermState").textContent =
+    state === "granted" ? "Diizinkan" :
+    state === "denied" ? "Ditolak" :
+    state === "prompt" ? "Belum diputuskan" : "Tidak diketahui";
+  el("notifPermBtn").disabled = state === "granted";
+}
+el("notifPermBtn").addEventListener("click", async () => {
+  try { await invoke("request_notif_permission"); } catch {}
+  refreshNotifPermUI();
+});
 for (const inp of [el("lockOldPin"), el("lockNewPin"), el("lockNewPin2")]) {
   inp.addEventListener("keydown", (e) => { if (e.key === "Enter") saveLockForm(); });
   inp.addEventListener("input", () => { inp.value = inp.value.replace(/\D/g, "").slice(0, 6); });
@@ -3836,6 +3869,7 @@ function savePermChoices() {
   s.permAsked = true;
   store.save(services);
   pushNotifPolicy(s);
+  pushServiceName(s);
   pushMediaPolicy(s);
   render();
 }
@@ -4806,7 +4840,7 @@ async function applyImport(snap) {
   resyncMute();
   pushAgentConfig();
   for (const id of pinned) invoke("set_pinned", { id, pinned: true });
-  for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
+  for (const s of services) { pushNotifPolicy(s); pushServiceName(s); pushMediaPolicy(s); }
   for (const id of oldPinned) {
     if (!pinned.has(id)) invoke("set_pinned", { id, pinned: false });
   }
@@ -5675,7 +5709,7 @@ async function init() {
   // Notification and media policies go to Rust too, before any
   // service webview is created below: the permission handler on
   // each webview reads them on every request.
-  for (const s of services) { pushNotifPolicy(s); pushMediaPolicy(s); }
+  for (const s of services) { pushNotifPolicy(s); pushServiceName(s); pushMediaPolicy(s); }
   // Mode Senyap (v0.13.0): config.json may have replaced the
   // stored model during applyConfigFromRust, so reload it and
   // push the effective bool before any webview exists.
@@ -5683,6 +5717,24 @@ async function init() {
   pushAgentConfig();
   render();
   renderDlBtn();
+
+  // Android service bridge (v0.17.0-android.2): sync the
+  // persisted unread counts into the badges (counts may have
+  // changed while the UI was not loaded), and keep Rust's
+  // foreground flag current so OS notifications only fire in
+  // the background.
+  if (isMobile) {
+    invoke("unread_list").then((list) => {
+      if (Array.isArray(list)) for (const [id, count] of list) {
+        if (count > 0) unread.set(id, count); else unread.delete(id);
+        updateBadge(id, false);
+      }
+    }).catch(() => {});
+    document.addEventListener("visibilitychange", () => {
+      invoke("set_foreground", { foreground: !document.hidden }).catch(() => {});
+    });
+    refreshNotifPermUI();
+  }
 
   // App lock gate (v0.15.0): if a PIN credential exists, the
   // app starts locked — lock screen up, services hidden —
