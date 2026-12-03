@@ -4247,6 +4247,7 @@ fn copy_file_to_clipboard(_path: String) -> Result<(), String> {
 /// Limitation: on pages with a strict CSP the button may render
 /// unstyled but stays clickable; the Android Back button is the
 /// backup path home.
+#[cfg(target_os = "android")]
 const MOBILE_BACK_BUTTON_SCRIPT: &str = r##"(function(){var h=location.hostname,p=location.protocol,href=location.href;if(p!=="http:"&&p!=="https:")return;if(h==="tauri.localhost"||p==="tauri:"||href.indexOf("http://tauri.localhost")===0||href.indexOf("https://tauri.localhost")===0||href.indexOf("tauri://localhost")===0)return;function addBtn(){if(document.getElementById("sodium-mobile-back"))return;if(!document.body)return;var b=document.createElement("button");b.id="sodium-mobile-back";b.type="button";b.textContent="‹ Sodium";b.setAttribute("style","position:fixed;left:12px;bottom:12px;z-index:2147483647;min-width:48px;min-height:48px;padding:0 16px;border-radius:24px;border:1px solid #2c2e36;background:#f5c518;color:#14161a;font:600 15px system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.5);cursor:pointer;");b.addEventListener("click",function(){try{if(window.__TAURI__&&window.__TAURI__.core&&window.__TAURI__.core.invoke){window.__TAURI__.core.invoke("show_sodium_ui").catch(function(){history.back();});}else{history.back();}}catch(e){history.back();}});document.body.appendChild(b);}if(document.body)addBtn();else document.addEventListener("DOMContentLoaded",addBtn);})();"##;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -4666,7 +4667,7 @@ mod tests {
         let blob = encrypt(&key, b"token-rahasia-32-byte").unwrap();
         // [0x01 version][12-byte nonce][ciphertext + 16-byte tag].
         assert_eq!(blob[0], 0x01);
-        assert_eq!(blob.len(), 1 + 12 + 20 + 16);
+        assert_eq!(blob.len(), 1 + 12 + b"token-rahasia-32-byte".len() + 16);
         assert_eq!(decrypt(&key, &blob).unwrap(), b"token-rahasia-32-byte");
         // No entropy (Hello / agent secrets) round-trips too.
         let key_none = derive_key(&master, None);
