@@ -29,6 +29,12 @@ const UI_LABEL: &str = "ui";
 #[cfg(target_os = "android")]
 const UI_LABEL: &str = "main";
 
+/// Notification channel for Android unread notifications
+/// (v0.17.0-android.2): one channel for all services, so the
+/// user configures them in one place in system Settings.
+#[cfg(target_os = "android")]
+const NOTIF_CHANNEL_ID: &str = "sodium-messages";
+
 /// Width of the divider strip between the two panes in split
 /// view (v0.9.0). The strip is rendered by Sodium's own UI in the
 /// gap the layout leaves between the main and companion webviews.
@@ -169,6 +175,52 @@ struct AppState {
     /// reload on navigation back would immediately re-open the
     /// last service (restoreSession runs on every boot).
     suppress_restore: Mutex<bool>,
+    /// Android service bridge (v0.17.0-android.2): unread counts
+    /// per service id, fed by the page-title listener and the
+    /// Android bridge script. Desktop never populates this map
+    /// (its unread lives only in the UI's JS memory), so a
+    /// missing entry is 0.
+    unread_counts: Mutex<HashMap<String, usize>>,
+    /// Display name per service id (Android only), pushed by
+    /// the UI alongside the notification policy: the OS
+    /// notification title. Falls back to the id when never
+    /// pushed.
+    service_names: Mutex<HashMap<String, String>>,
+    /// URL of the service currently shown in the single Android
+    /// webview (Android only). Set by switch_service_android;
+    /// the title listener compares the webview's current host
+    /// against this to ignore titles from the UI or a previous
+    /// service (the event may fire before or after a
+    /// navigation).
+    active_url: Mutex<Option<String>>,
+    /// Whether the app is in the foreground (Android only):
+    /// true while the UI or a service page is visible. Pushed
+    /// by the UI (visibilitychange → set_foreground) and by
+    /// the Android bridge script (report_unread's visible
+    /// field). OS notifications only fire while false. Starts
+    /// true (see run()).
+    is_foreground: std::sync::atomic::AtomicBool,
+    /// Last accepted bridge report per service id, ms since
+    /// epoch (Android only): same-count repeats within the
+    /// throttle window are dropped, so a flickering title
+    /// cannot spam the badge/notify path.
+    last_report_ms: Mutex<HashMap<String, u64>>,
+    /// Last count an OS notification was shown for, per service
+    /// id (Android only): a notification updates only when the
+    /// count rises past this value. cfg-gated: desktop never
+    /// reads it.
+    #[cfg(target_os = "android")]
+    last_notified: Mutex<HashMap<String, usize>>,
+    /// Service URL per service id (Android only), recorded by
+    /// switch_service_android: the tap handler on an OS
+    /// notification needs the URL to open the service.
+    /// cfg-gated: desktop never reads it.
+    #[cfg(target_os = "android")]
+    service_urls: Mutex<HashMap<String, String>>,
+    /// Debounce generation/worker for unread.json writes —
+    /// same pattern as notifications (notif_save_gen/worker).
+    unread_save_gen: std::sync::atomic::AtomicU64,
+    unread_save_worker: std::sync::atomic::AtomicBool,
     /// Whether the link popup is currently open over the active service.
     link_open: Mutex<bool>,
     /// Split view (v0.9.0): whether split mode is on. The layout
@@ -872,6 +924,69 @@ fn parse_unread(title: &str) -> usize {
         return 0;
     }
     inner.parse().ok().filter(|&n| n <= 999).unwrap_or(0)
+}
+
+/// Clamp an unread count the way parse_unread does (0..=999).
+fn clamp_unread(count: usize) -> usize {
+    count.min(999)
+}
+
+/// Stable OS notification id for a service (Android bridge,
+/// v0.17.0-android.2): FNV-1a over the id, masked to a positive
+/// i32 and never 0, so a count rise updates the same
+/// notification instead of stacking new ones. Pure and
+/// deterministic — the tap handler reverses it by scanning the
+/// known service ids. Only used on Android and in tests.
+#[cfg(any(target_os = "android", test))]
+fn notif_id_for(id: &str) -> i32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in id.bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let v = (hash & 0x7fff_ffff) as i32;
+    if v == 0 {
+        1
+    } else {
+        v
+    }
+}
+
+/// Pure core of set_unread's dedupe (unit-testable): apply a new
+/// count to the map; returns Some(prev) when it changed, None
+/// when the count is unchanged. Count 0 removes the entry.
+fn apply_unread_count(
+    map: &mut HashMap<String, usize>,
+    id: &str,
+    count: usize,
+) -> Option<usize> {
+    let count = clamp_unread(count);
+    let prev = map.get(id).copied().unwrap_or(0);
+    if prev == count {
+        return None;
+    }
+    if count == 0 {
+        map.remove(id);
+    } else {
+        map.insert(id.to_string(), count);
+    }
+    Some(prev)
+}
+
+/// Pure decision for maybe_notify_unread (unit-testable):
+/// notify only on a genuine rise, while backgrounded, unmuted,
+/// allowed by the service policy, and with the OS permission
+/// granted. Only used on Android and in tests.
+#[cfg(any(target_os = "android", test))]
+fn should_notify_unread(
+    prev: usize,
+    next: usize,
+    foreground: bool,
+    muted: bool,
+    policy_deny: bool,
+    permission_granted: bool,
+) -> bool {
+    next > prev && !foreground && !muted && !policy_deny && permission_granted
 }
 
 /// Saved main-window geometry (logical pixels), restored on startup so
@@ -2020,6 +2135,301 @@ fn schedule_persist_notifications(app: &tauri::AppHandle) {
     });
 }
 
+/// Path of the durable unread store (Android bridge,
+/// v0.17.0-android.2): its own file next to config.json, so
+/// badges survive a restart.
+fn unread_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("unread.json"))
+}
+
+/// Load the persisted unread store at startup. A missing or
+/// damaged file is not an error: badges simply start empty.
+/// Invalid entries (bad id, zero, over the 999 cap) are
+/// dropped. Android only: desktop never reads unread.json.
+#[cfg(target_os = "android")]
+fn load_unread(app: &tauri::AppHandle) -> HashMap<String, usize> {
+    let Some(path) = unread_path(app) else {
+        return HashMap::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_str::<HashMap<String, usize>>(&text) else {
+        return HashMap::new();
+    };
+    raw.into_iter()
+        .filter(|(id, c)| valid_id(id) && *c > 0 && *c <= 999)
+        .collect()
+}
+
+/// Write the unread store atomically (temp file + rename), the
+/// same pattern as save_config / persist_notifications.
+fn persist_unread(app: &tauri::AppHandle) {
+    let Some(path) = unread_path(app) else {
+        return;
+    };
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let text = {
+        let map = state.unread_counts.lock().unwrap();
+        serde_json::to_string(&*map).unwrap_or_else(|_| "{}".to_string())
+    };
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join("unread.json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Debounced persist for unread.json — the same one-worker
+/// pattern as schedule_persist_notifications: count changes
+/// can arrive in bursts (a flickering title), so each change
+/// only bumps the generation and arms a single worker thread.
+fn schedule_persist_unread(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    state
+        .unread_save_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if state
+        .unread_save_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let state = handle.state::<AppState>();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let gen = state
+                .unread_save_gen
+                .load(std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if state
+                .unread_save_gen
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == gen
+            {
+                state
+                    .unread_save_worker
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                persist_unread(&handle);
+                return;
+            }
+        }
+    });
+}
+
+/// Record a new unread count for one service (Android bridge,
+/// v0.17.0-android.2). Dedupe: an unchanged count is a no-op
+/// (the badge and the OS notification are only touched on
+/// change). Count 0 removes the entry and cancels the
+/// service's OS notification on Android. A rise may raise an
+/// OS notification (see maybe_notify_unread). Persist is
+/// debounced to unread.json so badges survive a restart.
+/// Called by the title listener and by report_unread; desktop
+/// never calls it (its unread lives only in JS memory).
+fn set_unread(app: &tauri::AppHandle, id: &str, count: usize) {
+    let state = app.state::<AppState>();
+    let Some(prev) = ({
+        let mut map = state.unread_counts.lock().unwrap();
+        apply_unread_count(&mut map, id, count)
+    }) else {
+        return;
+    };
+    let count = clamp_unread(count);
+    let _ = app.emit_to(UI_LABEL, "unread-changed", (id.to_string(), count));
+    if count == 0 {
+        #[cfg(target_os = "android")]
+        cancel_os_notification(app, id);
+    } else if count > prev {
+        #[cfg(target_os = "android")]
+        maybe_notify_unread(app, id, prev, count);
+    }
+    schedule_persist_unread(app);
+}
+
+/// Forget a service's unread state (its webview was destroyed
+/// or evicted): remove the count, cancel its OS notification
+/// on Android, persist when something changed. The
+/// badge-clearing emit stays with the caller — every call site
+/// already emits unread 0 itself.
+fn clear_unread(app: &tauri::AppHandle, id: &str) {
+    let state = app.state::<AppState>();
+    let had = {
+        let mut map = state.unread_counts.lock().unwrap();
+        map.remove(id).is_some()
+    };
+    #[cfg(target_os = "android")]
+    cancel_os_notification(app, id);
+    if had {
+        schedule_persist_unread(app);
+    }
+}
+
+/// Android only: show (or update) the OS notification for a
+/// service whose unread count just rose. One stable
+/// notification id per service, so a rise updates the same
+/// notification instead of stacking new ones. Fires only
+/// while the app is in the background, the global mute is off,
+/// the service's policy is not "deny", and the OS permission
+/// is granted (never prompted from here — the UI owns the ask
+/// in Settings). The body carries only the count, never
+/// message content, so nothing sensitive leaks onto a locked
+/// screen. The same event is mirrored into the in-app panel
+/// (record_notification + "notif-added") so the panel and the
+/// OS notification agree.
+#[cfg(target_os = "android")]
+fn maybe_notify_unread(app: &tauri::AppHandle, id: &str, prev: usize, count: usize) {
+    use tauri_plugin_notification::NotificationExt;
+    let state = app.state::<AppState>();
+    let foreground = state
+        .is_foreground
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let muted = *state.global_mute.lock().unwrap();
+    let policy_deny = state
+        .notif_policy
+        .lock()
+        .unwrap()
+        .get(id)
+        .map(String::as_str)
+        == Some("deny");
+    let granted = matches!(
+        app.notification().permission_state(),
+        Ok(tauri::plugin::PermissionState::Granted)
+    );
+    if !should_notify_unread(prev, count, foreground, muted, policy_deny, granted) {
+        return;
+    }
+    let name = state
+        .service_names
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| id.to_string());
+    let body = format!("{count} pesan belum dibaca");
+    let shown = app
+        .notification()
+        .builder()
+        .id(notif_id_for(id))
+        .channel_id(NOTIF_CHANNEL_ID)
+        .title(name.clone())
+        .body(body.clone())
+        .auto_cancel()
+        .show();
+    if shown.is_err() {
+        return;
+    }
+    state
+        .last_notified
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), count);
+    // Mirror into the in-app panel (same tag per service, so a
+    // rise replaces the previous entry instead of stacking —
+    // record_notification's tag rule).
+    let note = PageNotification {
+        service_id: id.to_string(),
+        title: name,
+        body,
+        at_ms: unix_ms(),
+        tag: format!("unread-{id}"),
+    };
+    let outcome = {
+        let mut list = state.page_notifications.lock().unwrap();
+        let outcome = record_notification(&mut list, note.clone());
+        if list.len() > 200 {
+            let excess = list.len() - 200;
+            list.drain(..excess);
+        }
+        outcome
+    };
+    match outcome {
+        NotifRecord::Added => {
+            let _ = app.emit_to(UI_LABEL, "notif-added", note);
+            schedule_persist_notifications(app);
+        }
+        NotifRecord::Replaced => schedule_persist_notifications(app),
+        NotifRecord::Dropped => {}
+    }
+}
+
+/// Android only: dismiss a service's delivered OS
+/// notification (its count fell to zero) and forget the last
+/// notified count. A notification the user already dismissed
+/// is a silent no-op.
+#[cfg(target_os = "android")]
+fn cancel_os_notification(app: &tauri::AppHandle, id: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let state = app.state::<AppState>();
+    state.last_notified.lock().unwrap().remove(id);
+    let _ = app.notification().remove_active(vec![notif_id_for(id)]);
+}
+
+/// Android only: which service an OS notification id belongs
+/// to, by reversing notif_id_for over the services that have
+/// (or recently had) a count. Falls back to nothing when the
+/// notification predates a restart — the tap then just opens
+/// the app.
+#[cfg(target_os = "android")]
+fn service_id_for_notif(state: &AppState, notif_id: i32) -> Option<String> {
+    let counts = state.unread_counts.lock().unwrap();
+    if let Some(id) = counts.keys().find(|id| notif_id_for(id) == notif_id) {
+        return Some(id.clone());
+    }
+    drop(counts);
+    let last = state.last_notified.lock().unwrap();
+    last.keys()
+        .find(|id| notif_id_for(id) == notif_id)
+        .cloned()
+}
+
+/// Android title listener (v0.17.0-android.2): one half of the
+/// unread detection, on the main webview's title changes (the
+/// UI page included — gated out by URL). Only the active
+/// service's titles count: the event may fire before or after
+/// a navigation, so a title whose page host is not the active
+/// service's host is ignored (stale title from the previous
+/// service or from the UI). A stale attribution that slips
+/// through is self-healing: the bridge script reports the
+/// authoritative URL, and the next title change corrects it.
+#[cfg(target_os = "android")]
+fn handle_android_title(app: &tauri::AppHandle, title: &str) {
+    let state = app.state::<AppState>();
+    let Some(wv) = app.get_webview(UI_LABEL) else {
+        return;
+    };
+    let Ok(current) = wv.url() else {
+        return;
+    };
+    // Sodium's own UI page: never a service title.
+    if let Some(ui_url) = state.ui_url.lock().unwrap().clone() {
+        if current.to_string() == ui_url {
+            return;
+        }
+    }
+    let Some(active_url) = state.active_url.lock().unwrap().clone() else {
+        return;
+    };
+    let Ok(active_parsed) = tauri::Url::parse(&active_url) else {
+        return;
+    };
+    if current.host_str() != active_parsed.host_str() {
+        return;
+    }
+    let Some(active_label) = state.active.lock().unwrap().clone() else {
+        return;
+    };
+    let id = id_from_label(&active_label).to_string();
+    set_unread(app, &id, parse_unread(title));
+}
+
 /// The notification panel's snapshot (v0.11.0): newest first,
 /// the order the panel renders.
 #[tauri::command]
@@ -2265,6 +2675,16 @@ fn switch_service_android(
         .ok_or("webview utama tidak ditemukan")?;
     wv.navigate(parsed).map_err(|e| e.to_string())?;
     *state.active.lock().unwrap() = Some(label.to_string());
+    // Bridge (v0.17.0-android.2): record the service's URL for
+    // the title listener's host gate and for the notification
+    // tap handler.
+    let id = id_from_label(label).to_string();
+    state
+        .service_urls
+        .lock()
+        .unwrap()
+        .insert(id, url.to_string());
+    *state.active_url.lock().unwrap() = Some(url.to_string());
     {
         let mut mru = state.alive_mru.lock().unwrap();
         mru.retain(|l| l != label);
@@ -2402,6 +2822,169 @@ fn consume_suppress_restore(state: State<'_, AppState>) -> bool {
     v
 }
 
+/// Android bridge report (v0.17.0-android.2): the bridge script
+/// on a service page reports the page's own unread count
+/// (title observer + read-on-load) and whether the page is
+/// visible. The page is untrusted input: the count is clamped,
+/// the URL must belong to the active service (host match),
+/// same-count repeats within the throttle window are dropped,
+/// and nothing from the page ever reaches an eval or an emit
+/// unfiltered — only the validated count reaches set_unread.
+/// The foreground flag is updated even when the count itself
+/// is dropped below: the bridge reports visibility on every
+/// visibilitychange, with the current count attached.
+/// On desktop this always fails validation (no active service
+/// URL is ever recorded there) — there is no caller.
+#[tauri::command]
+fn report_unread(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    count: usize,
+    url: String,
+    visible: bool,
+) -> Result<(), String> {
+    state
+        .is_foreground
+        .store(visible, std::sync::atomic::Ordering::SeqCst);
+    let count = clamp_unread(count);
+    if !valid_url(&url) {
+        return Err("invalid url".into());
+    }
+    let Ok(parsed) = tauri::Url::parse(&url) else {
+        return Err("invalid url".into());
+    };
+    let Some(active_url) = state.active_url.lock().unwrap().clone() else {
+        return Err("no active service".into());
+    };
+    let Ok(active_parsed) = tauri::Url::parse(&active_url) else {
+        return Err("no active service".into());
+    };
+    if parsed.host_str() != active_parsed.host_str() {
+        return Err("url is not the active service".into());
+    }
+    let Some(active_label) = state.active.lock().unwrap().clone() else {
+        return Err("no active service".into());
+    };
+    let id = id_from_label(&active_label).to_string();
+    // Throttle: a flickering title can report the same count
+    // many times a second; only the first within the window
+    // is processed.
+    {
+        let now = unix_ms();
+        let mut last = state.last_report_ms.lock().unwrap();
+        if let Some(prev_ms) = last.get(&id).copied() {
+            let stored = state
+                .unread_counts
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .unwrap_or(0);
+            if stored == count && now.saturating_sub(prev_ms) < 1000 {
+                return Ok(());
+            }
+        }
+        last.insert(id.clone(), now);
+    }
+    set_unread(&app, &id, count);
+    Ok(())
+}
+
+/// Snapshot of the persisted unread counts (Android bridge,
+/// v0.17.0-android.2): the UI syncs its badges from this at
+/// boot, closing the gap for counts that changed while the UI
+/// was not loaded. Sorted by service id for a stable order.
+/// Desktop returns an empty list — its unread lives only in
+/// JS memory.
+#[tauri::command]
+fn unread_list(state: State<'_, AppState>) -> Vec<(String, usize)> {
+    let mut list: Vec<(String, usize)> = state
+        .unread_counts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, c)| (id.clone(), *c))
+        .collect();
+    list.sort();
+    list
+}
+
+/// Foreground flag for the Android bridge (v0.17.0-android.2):
+/// pushed by the UI on visibilitychange. OS notifications
+/// only fire while false. Harmless on desktop (nothing reads
+/// it there).
+#[tauri::command]
+fn set_foreground(state: State<'_, AppState>, foreground: bool) {
+    state
+        .is_foreground
+        .store(foreground, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Display name for one service (Android bridge,
+/// v0.17.0-android.2): pushed by the UI alongside the
+/// notification policy, so the OS notification can use the
+/// service's real name as its title. Unknown/empty names fall
+/// back to the id at notify time. Harmless on desktop
+/// (nothing reads the map there).
+#[tauri::command]
+fn set_service_name(state: State<'_, AppState>, id: String, name: String) {
+    if !valid_id(&id) {
+        return;
+    }
+    let name: String = name.chars().take(100).collect();
+    let name = name.trim().to_string();
+    let mut map = state.service_names.lock().unwrap();
+    if name.is_empty() {
+        map.remove(&id);
+    } else {
+        map.insert(id, name);
+    }
+}
+
+/// OS notification permission state, as a plain string for the
+/// UI ("granted" | "denied" | "prompt" | "unknown"). Android
+/// only; desktop always reports "unknown" (the OS
+/// notifications there come from the service pages
+/// themselves).
+#[tauri::command]
+fn notif_permission_state(app: tauri::AppHandle) -> String {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        return match app.notification().permission_state() {
+            Ok(tauri::plugin::PermissionState::Granted) => "granted".to_string(),
+            Ok(tauri::plugin::PermissionState::Denied) => "denied".to_string(),
+            Ok(_) => "prompt".to_string(),
+            Err(_) => "unknown".to_string(),
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        "unknown".to_string()
+    }
+}
+
+/// Ask the OS for notification permission (Android only):
+/// shows the system prompt once; later calls are a no-op on
+/// Android (the user changes it in system Settings). Returns
+/// the resulting state string, same vocabulary as
+/// notif_permission_state. Desktop returns "unknown".
+#[tauri::command]
+fn request_notif_permission(app: tauri::AppHandle) -> String {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app.notification().request_permission();
+        return notif_permission_state(app);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        "unknown".to_string()
+    }
+}
+
 /// Destroy least-recently-used non-pinned webviews while more of
 /// them are alive than the user's "Hidup bareng" limit. Called after
 /// every switch and immediately when the limit itself changes, so
@@ -2469,6 +3052,7 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
                     "unread-changed",
                     (id_from_label(&v).to_string(), 0usize),
                 );
+                clear_unread(app, id_from_label(&v));
                 // Same for its per-webview bridge state: a dead
                 // webview must not stay marked as attached.
                 clear_bridge_state(state, id_from_label(&v));
@@ -2732,6 +3316,7 @@ async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: St
         let _ = wv.close();
     }
     let _ = app.emit_to(UI_LABEL, "unread-changed", (id.clone(), 0usize));
+    clear_unread(&app, &id);
     clear_bridge_state(&state, &id);
     // The webview is gone, so its downloads die with it
     // (v0.14.0): drop their observer entries rather than
@@ -2764,6 +3349,11 @@ async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: St
     state.notif_policy.lock().unwrap().remove(&id);
     state.media_policy.lock().unwrap().remove(&id);
     state.pinned.lock().unwrap().remove(&id);
+    // Bridge (v0.17.0-android.2): the service's URL and display
+    // name die with it too (a re-added service re-pushes both).
+    state.service_names.lock().unwrap().remove(&id);
+    #[cfg(target_os = "android")]
+    state.service_urls.lock().unwrap().remove(&id);
     // Delete the profile folder too: it holds cookies and session
     // tokens that must not outlive the service. WebView2 can keep
     // the files locked briefly after the webview closes, so a
@@ -2832,6 +3422,7 @@ async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: St
         let _ = wv.close();
     }
     let _ = app.emit_to(UI_LABEL, "unread-changed", (id.clone(), 0usize));
+    clear_unread(&app, &id);
     clear_bridge_state(&state, &id);
     // Same download-observer cleanup as close_service
     // (v0.14.0): the webview is gone, its downloads with it.
@@ -4235,6 +4826,14 @@ fn copy_file_to_clipboard(_path: String) -> Result<(), String> {
     Err("Salin file ke clipboard hanya tersedia di Windows.".to_string())
 }
 
+/// Android bridge script (v0.17.0-android.2): the title observer
+/// for unread counts. Included via include_str so it stays a
+/// plain JS file (bridge-android.js); combined with the back
+/// button into ONE initialization_script call in setup() (the
+/// v0.10.1 lesson: separate calls risk replacing each other).
+#[cfg(target_os = "android")]
+const MOBILE_BRIDGE_SCRIPT: &str = include_str!("../../bridge/bridge-android.js");
+
 /// Floating "‹ Sodium" back button (Android single-webview,
 /// v0.17.0-android.1): injected as an initialization script on
 /// the main webview, so it runs on every navigation — including
@@ -4287,6 +4886,11 @@ pub fn run() {
             })
             .build(),
     );
+    // OS notifications on Android (v0.17.0-android.2): the
+    // notification plugin is Android-only — desktop
+    // notifications come from the service pages themselves.
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_notification::init());
     builder
         .manage(AppState {
             max_alive: Mutex::new(1),
@@ -4298,6 +4902,11 @@ pub fn run() {
             profile_gen: Mutex::new(HashMap::new()),
             gate_check_worker: std::sync::atomic::AtomicBool::new(false),
             notif_save_worker: std::sync::atomic::AtomicBool::new(false),
+            unread_save_worker: std::sync::atomic::AtomicBool::new(false),
+            // Bridge (v0.17.0-android.2): the app starts in the
+            // foreground; the flag only flips on visibility
+            // reports after this.
+            is_foreground: std::sync::atomic::AtomicBool::new(true),
             ..Default::default()
         })
         .setup(|app| {
@@ -4346,6 +4955,11 @@ pub fn run() {
             };
             #[cfg(target_os = "android")]
             let (window, ui_wv) = {
+                // Unread detection, primary path
+                // (v0.17.0-android.2): the main webview's title
+                // changes feed set_unread — see
+                // handle_android_title for the gating.
+                let app_for_title = app.handle().clone();
                 let _main = tauri::webview::WebviewWindowBuilder::new(
                     app.handle(),
                     "main",
@@ -4357,9 +4971,17 @@ pub fn run() {
                 // instead of the mobile one. JS must NOT detect
                 // mobile from the UA — it uses is_mobile.
                 .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-                // Floating back button on remote service pages
-                // (see MOBILE_BACK_BUTTON_SCRIPT).
-                .initialization_script(MOBILE_BACK_BUTTON_SCRIPT)
+                // Floating back button + bridge script on remote
+                // service pages, in ONE initialization_script call
+                // (v0.10.1 lesson: separate calls risk replacing
+                // each other). See MOBILE_BACK_BUTTON_SCRIPT and
+                // MOBILE_BRIDGE_SCRIPT.
+                .initialization_script(format!(
+                    "{MOBILE_BACK_BUTTON_SCRIPT}\n;\n{MOBILE_BRIDGE_SCRIPT}"
+                ))
+                .on_document_title_changed(move |_, title| {
+                    handle_android_title(&app_for_title, &title)
+                })
                 .on_download(make_download_handler(
                     app.handle().clone(),
                     state.download_dir.clone(),
@@ -4400,6 +5022,17 @@ pub fn run() {
             if !saved_notifs.is_empty() {
                 *state.page_notifications.lock().unwrap() = saved_notifs;
             }
+            // The Android bridge's unread counts
+            // (v0.17.0-android.2): reload the persisted store so
+            // badges survive the restart. A missing or damaged
+            // file starts empty.
+            #[cfg(target_os = "android")]
+            {
+                let saved_unread = load_unread(app.handle());
+                if !saved_unread.is_empty() {
+                    *state.unread_counts.lock().unwrap() = saved_unread;
+                }
+            }
             *state.main_window.lock().unwrap() = Some(window);
             if let Ok(dir) = app.path().download_dir() {
                 *state.download_dir.lock().unwrap() = dir;
@@ -4416,6 +5049,58 @@ pub fn run() {
             #[cfg(target_os = "android")]
             if let Ok(dir) = app.path().app_data_dir() {
                 let _ = ANDROID_KEY_DIR.set(dir);
+            }
+            // OS notifications (v0.17.0-android.2, Android only):
+            // the channel the unread notifications target, and
+            // the tap handler that routes a tap back to its
+            // service. The plugin itself is registered in run()
+            // (.plugin(tauri_plugin_notification::init())).
+            #[cfg(target_os = "android")]
+            {
+                use tauri_plugin_notification::{
+                    Channel, Importance, NotificationExt, Visibility,
+                };
+                let notif = app.handle().notification();
+                let _ = notif.create_channel(
+                    Channel::builder(NOTIF_CHANNEL_ID, "Pesan Sodium")
+                        .description("Pesan belum dibaca dari layanan")
+                        .importance(Importance::High)
+                        .visibility(Visibility::Private)
+                        .build(),
+                );
+                let app_for_action = app.handle().clone();
+                let _ = notif.on_action(move |action| {
+                    // Only a tap on the notification body opens
+                    // the service; no actions are registered for
+                    // these notifications.
+                    if action.action_id() != "tap" {
+                        return;
+                    }
+                    let Some(notification) = action.notification() else {
+                        return;
+                    };
+                    let state = app_for_action.state::<AppState>();
+                    let Some(service_id) =
+                        service_id_for_notif(&state, notification.id())
+                    else {
+                        return;
+                    };
+                    let Some(url) = state
+                        .service_urls
+                        .lock()
+                        .unwrap()
+                        .get(&service_id)
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    let _ = switch_service_android(
+                        &app_for_action,
+                        &state,
+                        &label_for(&service_id),
+                        &url,
+                    );
+                });
             }
             // App lock (v0.15.0): seed the in-memory configured
             // flag from the credential store (the tray menu's
@@ -4443,6 +5128,12 @@ pub fn run() {
             is_mobile,
             show_sodium_ui,
             consume_suppress_restore,
+            report_unread,
+            unread_list,
+            set_foreground,
+            set_service_name,
+            notif_permission_state,
+            request_notif_permission,
             start_service_hidden,
             set_services_visible,
             set_drawer_open,
@@ -4621,7 +5312,11 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{decrypt, derive_key, encrypt, parse_unread, valid_id, valid_url};
+    use super::{
+        apply_unread_count, decrypt, derive_key, encrypt, notif_id_for, parse_unread,
+        should_notify_unread, valid_id, valid_url,
+    };
+    use std::collections::HashMap;
 
     #[test]
     fn unread_from_titles() {
@@ -4630,6 +5325,60 @@ mod tests {
         assert_eq!(parse_unread("Kotak Masuk (3) - a@b.com"), 3);
         assert_eq!(parse_unread("(2024) Rekap"), 0);
         assert_eq!(parse_unread("WhatsApp"), 0);
+    }
+
+    // Android service bridge (v0.17.0-android.2): the pure
+    // dedupe/clamp core of set_unread runs on Windows CI too.
+    #[test]
+    fn bridge_unread_count_apply() {
+        let mut map = HashMap::new();
+        // Insert.
+        assert_eq!(apply_unread_count(&mut map, "wa", 3), Some(0));
+        assert_eq!(map.get("wa"), Some(&3));
+        // Unchanged count: no-op.
+        assert_eq!(apply_unread_count(&mut map, "wa", 3), None);
+        // Rise and fall.
+        assert_eq!(apply_unread_count(&mut map, "wa", 5), Some(3));
+        assert_eq!(apply_unread_count(&mut map, "wa", 1), Some(5));
+        // Zero removes the entry; zero again is a no-op.
+        assert_eq!(apply_unread_count(&mut map, "wa", 0), Some(1));
+        assert!(!map.contains_key("wa"));
+        assert_eq!(apply_unread_count(&mut map, "wa", 0), None);
+        // Clamp: 1000+ reads as 999.
+        assert_eq!(apply_unread_count(&mut map, "wa", 5000), Some(0));
+        assert_eq!(map.get("wa"), Some(&999));
+    }
+
+    // Android service bridge (v0.17.0-android.2): the notify
+    // decision, every gate on its own.
+    #[test]
+    fn bridge_notify_decision() {
+        // Rise + background + unmuted + allowed + granted.
+        assert!(should_notify_unread(0, 3, false, false, false, true));
+        assert!(should_notify_unread(2, 3, false, false, false, true));
+        // No rise, no notify.
+        assert!(!should_notify_unread(3, 3, false, false, false, true));
+        assert!(!should_notify_unread(5, 3, false, false, false, true));
+        // Foreground: the user is already looking at it.
+        assert!(!should_notify_unread(0, 3, true, false, false, true));
+        // Muted / denied policy / no OS permission: silent.
+        assert!(!should_notify_unread(0, 3, false, true, false, true));
+        assert!(!should_notify_unread(0, 3, false, false, true, true));
+        assert!(!should_notify_unread(0, 3, false, false, false, false));
+    }
+
+    // Android service bridge (v0.17.0-android.2): the
+    // notification id is stable per service, positive, and
+    // distinct across services (so a tap routes back to the
+    // right one).
+    #[test]
+    fn bridge_notif_id_stable() {
+        let a = notif_id_for("whatsapp");
+        assert_eq!(a, notif_id_for("whatsapp"));
+        assert!(a > 0);
+        assert_ne!(a, notif_id_for("telegram"));
+        assert_ne!(notif_id_for(""), 0);
+        assert!(notif_id_for("") > 0);
     }
 
     #[test]
