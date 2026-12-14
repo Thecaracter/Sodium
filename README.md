@@ -5,7 +5,7 @@
 Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide itu dari nol: WhatsApp, Telegram, email, marketplace, sampai AI Studio tinggal dalam satu aplikasi Windows yang kecil — installernya cuma sekitar 2 MB — dan pemakaian RAM-nya dijaga tetap rendah dengan satu aturan sederhana: **kamu yang menentukan berapa layanan boleh hidup bersamaan.**
 
 ### [⬇ Unduh versi terbaru](https://github.com/aindranto/Sodium/releases/latest)
-Versi terbaru: **0.18.2** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
+Versi terbaru: **0.18.3** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
 
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows). Sodium Windows-first: Windows adalah target utama; Linux dan Mac menyusul lewat jalur porting per fase.
@@ -40,11 +40,15 @@ Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.0
 ### Kerja cepat
 - **Split view**: dua layanan berdampingan dalam satu jendela (untuk layar lebar).
 - **Quick Switcher** — tekan **Alt+Space**, ketik nama layanan, Enter. Atau pindah langsung dengan **Ctrl+1..9**, atau ke layanan sebelum/berikutnya sesuai urutan sidebar dengan **Ctrl+Tab** / **Ctrl+Shift+Tab**.
+- **Tombol kembali, maju, dan salin alamat** di bar atas, seperti browser biasa, untuk layanan yang halamannya berpindah-pindah seperti marketplace. Keadaan tombolnya mengikuti riwayat halaman yang sebenarnya.
 - Tarik & letakkan file langsung ke halaman layanan, sama seperti di browser.
 - Sodium bersembunyi di system tray saat jendela ditutup — layanan dan notifikasi tetap berjalan.
 
+### Kalau layanan berhenti
+- **Pemulihan crash**: bila proses sebuah layanan berhenti, Sodium memulihkannya otomatis satu kali dan menampilkan panel pemulihan bila terulang, bukan layar kosong tanpa penjelasan. Sesi login tetap tersimpan karena folder profil layanannya tidak berubah.
+
 ### Rapi, dan bisa diatur sesukamu
-- **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, adblock, sampai ekspor/impor — semua dalam satu panel. Grup Pengaturan bisa dilipat (bawaan tertutup, statusnya diingat), dan pengaturannya memakai saklar.
+- **Panel Pengaturan terpadu** (gir di bawah sidebar, atau **Ctrl+,**): layanan, kelompok, tampilan, adblock, sampai ekspor/impor — semua dalam satu panel. Grup Pengaturan bisa dilipat (bawaan tertutup, statusnya diingat), pengaturannya memakai saklar, dan daftar layanannya bisa disaring menurut nama, alamat, atau kelompok.
 - **Dua tema**: Obsidian Na bawaan, atau Glass dengan chrome blur — pilih di Pengaturan > Tampilan.
 - **Kunci aplikasi** dengan PIN dan Windows Hello — tombol gembok di sidebar, dan pilihan kapan kunci aktif (saat aplikasi dibuka lagi atau setelah tidak aktif).
 - Ikon layanan memakai logo brand asli atau glyph bersih **tanpa emoji**, dan bisa kamu atur sendiri: unggah gambar, pilih warna tile, sampai geser **slider hue** untuk mewarnai ulang ikon.
