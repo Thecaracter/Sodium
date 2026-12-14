@@ -19,6 +19,8 @@ Aplikasi sejenis yang berbasis Electron menggendong Chromium-nya sendiri: ratusa
 
 Hasil ukur di mesin yang sama (WhatsApp + Google AI Studio aktif): **Ferdium 1.022 MB vs Sodium ±860 MB** — dan selisihnya membesar seiring banyaknya layanan yang kamu daftarkan, karena di Sodium layanan yang tidak aktif tidak makan RAM sama sekali.
 
+Uji lapangan 12 Desember 2026 pada Sodium 0.18.1 di PC Intel Core i5-8300H, RAM 15,9 GB, grafis NVIDIA GTX 1050 Ti 4 GB dan Intel UHD 630 mencatat enam profil aktif bersamaan total 1.744 MB working set, sedangkan proses sodium.exe sendiri 13 MB. Penjumlahan working set menghitung memori bersama di tiap proses, jadi total itu batas atas; batas Hidup Bareng bawaan 1 membuat pemakaian harian jauh di bawah angka enam profil tersebut.
+
 ## Fitur
 
 ### Semua layananmu, satu tempat
