@@ -8,6 +8,8 @@ Suka ide Ferdium, tapi capek sama RAM-nya? Sodium adalah pembangunan ulang ide i
 Versi terbaru: **0.19.2** — lihat [catatan rilis](https://github.com/aindranto/Sodium/releases/latest).
 Website resmi: https://aindranto.github.io/sodium-website/
 
+> Catatan fork Thecaracter: build ini menyinkronkan basis upstream Sodium v0.19.2 dan membawa Sodium AI Agent (panel Agent, bot Telegram, memory, dan tools layanan). Cek update di aplikasi default memakai sumber Fork agar AI Agent tidak tertimpa build standar; sumber Pusat tetap bisa dipilih di Pengaturan.
+
 Untuk Windows 10/11 (memakai WebView2 yang sudah terpasang di Windows). Sodium Windows-first: Windows adalah target utama; Linux dan Mac menyusul lewat jalur porting per fase.
 
 ## Kenapa bisa ringan?

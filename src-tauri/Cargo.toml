@@ -16,6 +16,15 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["unstable", "tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# AI Agent memory semantik: rusqlite (SQLite ter-bundle; build
+# bawaannya mengaktifkan FTS5) + fastembed (ONNX Runtime, model
+# all-MiniLM-L6-v2 quantized ~23 MB, diunduh sekali saat pertama
+# dipakai). Cek SHA-256 file model memakai sha2 upstream di bawah
+# (=0.11.2), bukan pin lama 0.10. Build butuh internet karena `ort`
+# (dependensi fastembed) mengunduh binari ONNX Runtime saat build.
+rusqlite = { version = "0.32", features = ["bundled"] }
+fastembed = "4"
 rfd = "0.15"
 tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
@@ -39,6 +48,6 @@ sha2 = "=0.11.2"
 # operation's type can be named.
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Security_Credentials_UI"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Security_Credentials_UI"] }
 windows-future = "0.3"
 
