@@ -1,33 +1,92 @@
+/* Token roles (v0.16.8, A1 langkah 1; v0.16.10 menambah --border-dash):
+   one role per token. Surfaces climb one step per level — a control's
+   hover is one step up from its resting surface (transparent/panel →
+   raised, raised → hover). --pressed is the single press background for
+   ghost-style buttons (a step down, darker). --accent is the only
+   brand colour; everything else is neutral. */
 :root{color-scheme:dark;
+  /* surfaces: app background / window chrome (sidebar, topbar) /
+     container (panels, drawers) / container-high (cards, rows,
+     resting buttons) */
   --bg:#0e0f12; --chrome:#15171c; --panel:#17191f; --raised:#1f2127;
+  /* state layer: hover step / press background */
   --hover:#26282f; --pressed:#1a1c21;
-  --border:#22242a; --border-strong:#2c2e36;
+  /* outline: hairline / strong / dashed (tombol tambah layanan +
+     tombol tambah grup, dulu literal #3a3d46 di dua tempat) */
+  --border:#22242a; --border-strong:#2c2e36; --border-dash:#3a3d46;
+  /* on-surface text: primary / secondary / muted / faint */
   --text:#f2f3f5; --text-2:#c9cdd4; --muted:#9ba1ab; --faint:#6e727c;
+  /* accent (Sodium yellow): rest / hover / press / dim wash /
+     text on accent */
   --accent:#f5c518; --accent-hover:#ffd23d; --accent-press:#e0af14;
   --accent-dim:rgba(245,197,24,.12); --on-accent:#14161a;
+  /* danger: wash / wash hover / text; badge (unread, update dot) */
   --danger-bg:rgba(229,72,77,.14); --danger-bg-hover:rgba(229,72,77,.2);
   --danger-text:#f09399; --badge:#e5484d;
+  /* elevation */
   --shadow:0 12px 40px rgba(0,0,0,.5);
+  /* motion */
   --ease-out:cubic-bezier(0.23,1,0.32,1);
   --ease-in-out:cubic-bezier(0.77,0,0.175,1);
+  /* geometry: service tile / small tile */
   --svc:48px; --svc-sm:28px}
+/* Tema Glass (v0.18.1, Level 1 — CSS saja, tanpa ubah Rust,
+   tanpa jendela transparan, tanpa restart): menimpa permukaan
+   opak Obsidian dengan rgba semi transparan dan memberi blur
+   pada chrome + panel mengambang. Tanpa atribut data-theme,
+   atau data-theme="obsidian", CSS di atas berlaku persis
+   seperti sebelumnya. Aksen, badge, dan token lain tidak
+   disentuh. Konten layanan tidak ikut berubah. */
+:root[data-theme="glass"]{
+  --bg:rgba(14,15,18,.88); --chrome:rgba(21,23,28,.72);
+  --panel:rgba(23,25,31,.78); --raised:rgba(31,33,39,.62);
+  --hover:rgba(38,40,47,.72); --pressed:rgba(26,28,33,.8);
+  --border:rgba(255,255,255,.09); --border-strong:rgba(255,255,255,.16);
+  --border-dash:rgba(255,255,255,.22)}
+:root[data-theme="glass"] #sidebar,
+:root[data-theme="glass"] #topbar,
+:root[data-theme="glass"] #linkBar,
+:root[data-theme="glass"] #companionBar,
+:root[data-theme="glass"] #splitPicker,
+:root[data-theme="glass"] #crashPanel,
+:root[data-theme="glass"] .picker,
+:root[data-theme="glass"] .drawer,
+:root[data-theme="glass"] .popMenu,
+:root[data-theme="glass"] #toast{backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px) saturate(1.4)}
 *{box-sizing:border-box}
+/* Text selection is off across the app UI (5 Des 2026): Sodium is a
+   desktop app, not a web page, so labels, buttons and panel text must
+   not highlight or drag like browser content. Editable controls are
+   re-enabled below; the #manageList.dragging rule further down stays
+   as-is (now redundant, kept for clarity). */
+body{-webkit-user-select:none;user-select:none}
+input,textarea,select,[contenteditable]{-webkit-user-select:text;user-select:text}
+img,.svcImg{-webkit-user-drag:none}
 body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);overflow:hidden}
 #sidebar{position:fixed;left:0;top:0;bottom:0;width:76px;background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
 #activePill{position:absolute;left:3px;top:0;width:4px;height:24px;border-radius:2px;background:var(--accent);transition:transform .18s var(--ease-in-out),opacity .15s ease;z-index:11;pointer-events:none}
-#services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1}
-.svc{width:var(--svc);height:var(--svc);border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:hidden;padding:0}
+#servicesWrap{position:relative;flex:1;min-height:0;width:100%;display:flex;flex-direction:column;align-items:center}
+#services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0}
+.svcFade{position:absolute;left:0;right:0;height:28px;pointer-events:none;z-index:2}
+#svcFadeTop{top:0;background:linear-gradient(var(--chrome),transparent)}
+#svcFadeBottom{bottom:0;background:linear-gradient(transparent,var(--chrome))}
+.svc{width:var(--svc);height:var(--svc);flex:none;border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:hidden;padding:0}
 .svc:hover{background:var(--hover)}
 .svc.active{background:var(--hover)}
 .svc .pin{position:absolute;top:3px;left:3px;width:8px;height:8px;border-radius:50%;background:var(--accent);z-index:2}
 .svc .badge{position:absolute;top:1px;right:1px;min-width:17px;height:17px;border-radius:9px;background:var(--badge);color:#fff;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;z-index:2;transition:transform .15s var(--ease-out)}
 .svc .badge.pop{transform:scale(1.25)}
+.svc .crashMark{position:absolute;bottom:3px;left:50%;transform:translateX(-50%);width:8px;height:8px;border-radius:50%;background:var(--badge);z-index:2}
 .svcImg{width:100%;height:100%;object-fit:cover;display:block}
-.svc.disabled{filter:grayscale(1);opacity:.4}
-.svc.disabled:hover{background:var(--raised)}
-#addBtn{width:44px;height:44px;border-radius:14px;border:1px dashed #3a3d46;background:transparent;color:var(--muted);font-size:22px;cursor:pointer}
+#addBtn{width:44px;height:44px;border-radius:14px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font-size:22px;cursor:pointer}
+#parkedBtn{position:relative;width:44px;height:44px;flex:none;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
+#parkedBtn[hidden]{display:none}
+#parkedBtn:hover{background:var(--hover);color:var(--text)}
+.parkedCount{position:absolute;top:-4px;right:-4px;min-width:18px;height:18px;border-radius:9px;background:var(--raised);border:1px solid var(--border-strong);color:var(--text);font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;padding:0 4px;pointer-events:none}
 #settingsBtn{width:44px;height:44px;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
 #settingsBtn:hover{background:var(--hover);color:var(--text)}
+#lockBtn{width:44px;height:44px;border-radius:14px;border:1px solid var(--border-strong);background:var(--raised);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center}
+#lockBtn:hover{background:var(--hover);color:var(--text)}
 .svc{display:flex;flex-direction:column;align-items:center;justify-content:center}
 .svcName{font-size:9px;line-height:1.15;color:var(--muted);max-width:64px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .svc.active .svcName{color:var(--text)}
@@ -37,6 +96,10 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgSettings{display:flex;flex-wrap:wrap;gap:8px 24px;padding:12px 0;border-bottom:1px solid var(--border);margin-bottom:12px}
 .mgSetItem{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);cursor:pointer}
 .mgSetItem select{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:4px 6px;font-size:12px}
+.mgFilterRow{display:flex;align-items:center;gap:10px;margin:0 0 10px}
+#manageFilter{flex:0 1 280px;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
+.mgFilterCount{font-size:12px;color:var(--muted);white-space:nowrap}
+.mgEmpty{font-size:13px;color:var(--muted);padding:14px 4px}
 .manageList{overflow-y:auto;overscroll-behavior:contain;margin:0 0 16px;flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding-right:4px}
 .mgRow{display:grid;grid-template-columns:20px 36px 1fr auto auto;gap:12px;align-items:center;background:var(--raised);border:1px solid var(--border-strong);border-radius:12px;padding:10px 12px}
 .mgRow.off{opacity:.6}
@@ -45,6 +108,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgRow.dropBelow{box-shadow:0 2px 0 0 var(--accent)}
 .mgGrip{display:flex;align-items:center;justify-content:center;color:var(--faint);cursor:grab;touch-action:none}
 .mgGrip:active{cursor:grabbing}
+.mgGrip.off{opacity:.3;cursor:default}
 #manageList.dragging{user-select:none}
 #manageList.dragging .mgGrip{cursor:grabbing}
 .mgAct.danger:hover{background:var(--danger-bg);color:var(--danger-text)}
@@ -71,9 +135,26 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgFormBtns{display:flex;justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap}
 .mgFormBtnsSide{display:flex;gap:8px;flex-wrap:wrap}
 .mgFormBtns button{padding:7px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
-#topbar{position:fixed;left:76px;top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:10px;padding:0 12px;z-index:9}
-.topLeft{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
-.topLeft #reloadBtn{flex:none}
+#topbar{position:fixed;left:76px;top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
+/* Loading bar (v0.19.1): a 3px accent line on the bottom edge
+   of the chrome that owns the pane (topbar, companion header,
+   link bar), because an HTML bar over the native service area
+   would be covered by the webview. The fill only ever moves
+   to stage targets that map to real WebView2 navigation
+   events; no percentage is shown. Geometry (left/width) is
+   painted by paintLoadBars in main.js. */
+.loadBar{position:fixed;height:3px;background:var(--accent-dim);pointer-events:none;z-index:9;overflow:hidden}
+.loadBar[hidden]{display:none}
+#loadBarMain{left:76px;top:41px}
+#loadBarCompanion{top:73px;z-index:8}
+#loadBarPopup{left:100px;top:81px}
+.loadBarFill{height:100%;width:100%;background:var(--accent);border-radius:0 2px 2px 0;transform-origin:left;transform:scaleX(0);transition:transform .18s var(--ease-out),opacity .12s ease}
+.loadBar.creeping .loadBarFill{transition:transform 2.5s var(--ease-out),opacity .12s ease}
+.loadBar.waiting .loadBarFill{animation:loadPulse 1.6s ease-in-out infinite}
+.loadBar.fading{opacity:0;transition:opacity .12s ease}
+@keyframes loadPulse{0%,100%{opacity:1}50%{opacity:.45}}
+.topLeft{display:flex;align-items:center;gap:8px;min-width:0}
+.topLeft #backBtn,.topLeft #fwdBtn,.topLeft #reloadBtn,.topLeft #copyUrlBtn{flex:none}
 #activeName{font-weight:600;font-size:14px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .naTile{width:56px;height:56px;border-radius:14px;background:var(--accent);color:var(--on-accent);font-size:26px;font-weight:800;display:flex;align-items:center;justify-content:center;margin:0 0 16px}
 ::-webkit-scrollbar{width:10px;height:10px}
@@ -84,19 +165,33 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:30px;height:28px;font-weight:600;cursor:pointer}
 .zoomCtl button:hover{background:var(--hover)}
 #zoomLabel{min-width:54px;font-size:12px;font-variant-numeric:tabular-nums}
+#crashPanel{position:fixed;left:76px;right:0;top:44px;bottom:0;z-index:7;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto}
+#crashPanel[hidden]{display:none}
+.crashCard{max-width:420px;text-align:center}
+.crashCard h2{margin:0 0 10px;font-size:20px}
+.crashCard p{margin:0 0 20px;font-size:13px;line-height:1.55;color:var(--muted)}
+.crashBtns{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.crashBtns button{padding:9px 16px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:13px}
 #linkBar{position:fixed;left:76px;right:0;top:44px;height:40px;background:var(--panel);border-bottom:1px solid var(--border-strong);display:flex;align-items:center;gap:12px;padding:0 12px;z-index:9}
 #linkBar[hidden]{display:none}
+body.drawerOccupied #linkBar{right:min(380px,calc(100vw - 108px))}
+body.drawerOccupied #welcome{margin-right:min(380px,calc(100vw - 108px))}
 #linkUrlText{flex:1;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .linkBtns{display:flex;gap:6px}
 .linkBtns button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
 .linkBtns button:hover{background:var(--hover)}
-#toast{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(520px,42vw);background:var(--raised);border:1px solid var(--border-strong);border-radius:99px;padding:4px 14px;font-size:12px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}
+#toast{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) translateY(-4px);width:min(520px,42vw);background:var(--raised);border:1px solid var(--border-strong);border-radius:99px;padding:4px 14px;font-size:12px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;opacity:0;transition:opacity .15s var(--ease-out),transform .15s var(--ease-out)}
 #toast[hidden]{display:none}
-#toast:not([hidden]){animation:toastIn .15s var(--ease-out)}
-@keyframes toastIn{from{opacity:0;transform:translate(-50%,-50%) translateY(-4px)}to{opacity:1;transform:translate(-50%,-50%) translateY(0)}}
+#toast:not([hidden]):not(.closing){opacity:1;transform:translate(-50%,-50%) translateY(0)}
 .toolBtn{display:flex;align-items:center;justify-content:center;min-width:30px;height:30px;padding:0 6px;background:transparent;border:1px solid transparent;border-radius:8px;color:var(--muted);cursor:pointer}
 .toolBtn:hover{background:var(--raised);color:var(--text)}
 .toolBtn.wide{font-size:12px;padding:0 10px}
+.toolBtn:disabled{opacity:.35;cursor:default}
+.toolBtn:disabled:hover{background:transparent;color:var(--muted)}
+/* Narrow windows (v0.18.3): the copy-address button is the first
+   topbar casualty, then the version label; back/forward never hide. */
+@media (max-width:1100px){#copyUrlBtn{display:none}}
+@media (max-width:1000px){.appVersion{display:none}}
 .topLeft #notifBtn{flex:none}
 #notifBtn[hidden]{display:none}
 #notifBtn.notifDim{opacity:.55}
@@ -127,9 +222,9 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    rows use the same stack minus the bar. */
 .dlRowCol{flex-direction:column;align-items:stretch;gap:7px}
 .dlBar{height:5px;border-radius:3px;background:var(--border-strong);overflow:hidden}
-.dlBarFill{height:100%;border-radius:3px;background:var(--accent);transition:width .25s var(--ease-out)}
+.dlBarFill{height:100%;border-radius:3px;background:var(--accent);transform-origin:left;transition:transform .25s var(--ease-out)}
 .dlBarFill.indet{width:40%!important;transition:none;animation:dlIndet 1.1s ease-in-out infinite alternate}
-@keyframes dlIndet{from{margin-left:0}to{margin-left:60%}}
+@keyframes dlIndet{from{transform:translateX(0)}to{transform:translateX(150%)}}
 .dlActs{display:flex;gap:6px;justify-content:flex-end}
 .dlActBtn{background:var(--panel);border:1px solid var(--border-strong);border-radius:8px;color:var(--text);font:inherit;font-size:12px;font-weight:600;padding:4px 10px;cursor:pointer}
 .dlActBtn:hover{background:var(--raised)}
@@ -152,20 +247,22 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .inboxBadge.pop{transform:scale(1.25)}
 .inboxBadge[hidden]{display:none}
 /* Notification drawer (v0.11.1): a right-side drawer under
-   the top bar, NOT a centred modal. In single mode Rust
-   shrinks the active service by the same width (the drawer
-   pushes it); in split mode it overlays the right pane. The
-   width formula is mirrored in Rust (drawer_width, shared
-   with the downloads drawer since v0.14.0) —
-   keep the two in step. The header stays fixed; only the
-   list scrolls. */
+   the top bar, NOT a centred modal. Rust shrinks the active
+   service by the same width (the drawer pushes it); in split
+   mode both panes share the remaining width (v0.19.0), so a
+   pinned drawer never parks the companion. The width formula
+   is mirrored in Rust (drawer_width, shared with the
+   downloads drawer since v0.14.0) — keep the two in step.
+   The header stays fixed; only the list scrolls. */
 .drawer{position:fixed;top:44px;right:0;bottom:0;width:min(380px,calc(100vw - 108px));background:var(--panel);color:var(--text);border-left:1px solid var(--border-strong);z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .drawer[hidden]{display:none}
 .drawer:not([hidden]){animation:drawerIn .18s var(--ease-out)}
+.drawer.noDrawerAnim:not([hidden]){animation:none}
+#inboxPinBtn.on{background:var(--accent-dim);color:var(--accent)}
 @keyframes drawerIn{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:translateX(0)}}
 .drawerHead{position:relative;display:flex;align-items:center;gap:6px;padding:12px 10px 12px 16px;border-bottom:1px solid var(--border);flex:none}
 .drawerHead h2{margin:0;font-size:16px;font-weight:600;flex:1;min-width:0}
-#inboxMenu{position:absolute;top:calc(100% + 4px);right:8px;transform-origin:top right}
+#inboxMenu,#dlMenu{position:absolute;top:calc(100% + 4px);right:8px;transform-origin:top right}
 .drawerList{overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding:12px}
 .inboxGroupHead{font-size:12px;font-weight:700;color:var(--text-2);padding:6px 2px 0}
 .inboxGroupHead:first-child{padding-top:0}
@@ -200,21 +297,16 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .fCard p{margin:0;font-size:12.5px;color:var(--muted);line-height:1.55}
 .welcomeHint{margin-top:22px;font-size:12.5px}
 .muted{color:var(--muted);line-height:1.55}
-.panel{position:fixed;left:92px;top:56px;width:320px;background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:14px;padding:20px;z-index:30;box-shadow:var(--shadow)}
-.panel:not([hidden]){animation:panelInFlat .16s var(--ease-out)}
-@keyframes panelInFlat{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
-.panel h2{margin:0 0 6px;font-weight:600}
-.panel label{display:block;margin:12px 0;font-size:13px;color:var(--muted)}
-.panel input{display:block;width:100%;margin-top:4px;padding:9px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
 .panelBtns{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .panelBtns.col{flex-direction:column;align-items:stretch;justify-content:flex-start}
-.panel button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 .btnPrimary{background:var(--accent);color:var(--on-accent);font-weight:700}
 .btnPrimary:hover{background:var(--accent-hover)}
 .btnPrimary:active{background:var(--accent-press)}
 .btnGhost{background:var(--raised);color:var(--text)}
 .btnGhost:hover{background:var(--hover)}
 .btnGhost:active{background:var(--pressed)}
+.btnGhost:disabled{opacity:.45;cursor:default}
+.btnGhost:disabled:hover{background:var(--raised)}
 .btnDanger{background:var(--danger-bg);color:var(--danger-text)}
 .btnDanger:hover{background:var(--danger-bg-hover)}
 .btnDanger:active{background:var(--danger-bg)}
@@ -224,6 +316,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 
 .picker{position:fixed;left:calc(76px + (100vw - 76px)/2);top:calc(44px + (100vh - 44px)/2);transform:translate(-50%,-50%);width:min(620px,calc(100vw - 108px));max-height:min(640px,calc(100vh - 96px));background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:16px;padding:20px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .picker:not([hidden]){animation:panelIn .18s var(--ease-out)}
+#quickPanel:not([hidden]){animation:none}
 @keyframes panelIn{from{opacity:0;transform:translate(-50%,-50%) translateY(6px) scale(.95)}to{opacity:1;transform:translate(-50%,-50%) translateY(0) scale(1)}}
 #ctxPanel{width:min(340px,calc(100vw - 108px))}
 #scrim{position:fixed;left:76px;top:44px;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:25}
@@ -232,7 +325,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 @keyframes fadeIn{from{opacity:0}}
 .appVersion{font-size:12px;color:var(--muted);white-space:nowrap}
 .picker[hidden]{display:none}
-.popMenu{position:fixed;width:208px;background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:12px;padding:6px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+.popMenu{position:fixed;width:208px;background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:12px;padding:6px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow);transform-origin:top center}
 .popMenu:not([hidden]){animation:popIn .16s var(--ease-out)}
 @keyframes popIn{from{opacity:0;transform:scale(.95)}to{opacity:1;transform:scale(1)}}
 .popMenu[hidden]{display:none}
@@ -250,6 +343,46 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .tileIcon{width:48px;height:48px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700}
 .tileName{font-size:12px;font-weight:600;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .tileBadge{position:absolute;top:6px;right:6px;font-size:10px;background:var(--bg);color:var(--muted);padding:2px 6px;border-radius:99px}
+/* Parked disabled services (v0.19.0, redesigned in v0.19.1
+   from Agung's minimalist mockup): a 480px modal dialog,
+   because an HTML panel cannot float over a native service
+   webview. Group sections scroll together inside the panel;
+   each card is an outlined tile with the real service icon,
+   its name, an "Aktifkan" pill that fills on hover/focus,
+   and a corner button for the same context menu as
+   right-click. Colours come from the theme tokens, so
+   Obsidian Na and Glass share the layout. No unread badge
+   is ever drawn for a service that is not running. */
+#parkedPanel{width:min(480px,calc(100vw - 108px));padding:28px 16px 16px}
+.parkedHead{align-items:flex-start;padding:0 12px}
+.parkedTitleWrap{min-width:0}
+.parkedHint{margin:6px 0 0;font-size:13px;line-height:1.5;color:var(--muted)}
+#parkedClose{width:44px;height:44px;flex:none;margin:-12px -12px 0 0;border-radius:8px;font-size:18px}
+.parkedGroups{overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;margin-top:4px;padding-bottom:2px}
+.parkedSection{padding:0 12px;margin-top:16px}
+.parkedSection:first-child{margin-top:12px}
+.parkedGroupHead{margin:0 0 8px;font-size:12px;font-weight:500;color:var(--muted);text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.parkedGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0;padding:0;list-style:none}
+.parkedCard{position:relative;min-width:0;border:1px solid var(--border-strong);border-radius:12px;opacity:.72;transition:background-color .12s ease,border-color .12s ease,opacity .12s ease}
+.parkedCard:hover,.parkedCard:focus-within{background:var(--raised);border-color:var(--border-dash);opacity:1}
+.parkedIconImg,.parkedIcon .svgIcon,.parkedIcon .txtIcon{filter:grayscale(1)}
+.parkedFoot{padding:12px 12px 0}
+.parkedMain{width:100%;height:100%;display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px 8px 12px;background:transparent;border:0;border-radius:11px;color:var(--text);font:inherit;cursor:pointer;text-align:center}
+.parkedIcon{width:36px;height:36px;flex:none;border-radius:8px;background:var(--raised);color:var(--text-2);display:grid;place-items:center;overflow:hidden;font-size:13px;font-weight:600;transition:background-color .12s ease}
+.parkedCard:hover .parkedIcon,.parkedCard:focus-within .parkedIcon{background:var(--hover)}
+.parkedIconImg{width:100%;height:100%;display:block;object-fit:cover}
+.parkedName{max-width:100%;font-size:13px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.parkedActivate{font-size:12px;line-height:1.25;padding:3px 12px;border:1px solid var(--border-dash);border-radius:999px;color:var(--text-2);transition:background-color .12s ease,border-color .12s ease,color .12s ease}
+.parkedCard:hover .parkedActivate,.parkedMain:focus-visible .parkedActivate{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.parkedMore{position:absolute;top:0;right:0;width:44px;height:44px;padding:0;background:transparent;border:0;border-radius:0 12px 0 8px;color:var(--muted);font:inherit;font-size:18px;line-height:1;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.parkedMore:hover{background:var(--hover);color:var(--text)}
+.parkedEmpty{color:var(--muted);font-size:13px;line-height:1.55;padding:18px 12px 8px}
+@media (max-width:560px){
+  #parkedPanel{padding:22px 12px 12px}
+  .parkedHead,.parkedSection{padding-left:0;padding-right:0}
+  #parkedClose{margin-right:-8px}
+  .parkedEmpty{padding-left:0;padding-right:0}
+}
 .pickerCustom{border-top:1px solid var(--border-strong);padding-top:12px}
 .pickerCustom h3{margin:0 0 8px;font-size:13px;color:var(--muted)}
 .customRow{display:flex;gap:8px;flex-wrap:wrap}
@@ -280,12 +413,17 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .muteDays label{display:flex;align-items:center;gap:4px;font-size:12px;background:var(--raised);border:1px solid var(--border-strong);padding:4px 8px;border-radius:8px;cursor:pointer}
 .muteNote{font-size:12px;margin-top:12px}
 .imgRow{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+/* .imgRow button (v0.16.10): no generic :hover here on purpose — the
+   two real buttons carry .btnGhost/.btnDanger, whose own hover rules
+   already give feedback; a generic rule would outrank
+   .btnDanger:hover and kill its red wash. :active scale rides the
+   shared press rule below. */
 .imgRow button{padding:8px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
 .iconPreview{width:40px;height:40px;border-radius:10px;object-fit:cover;border:1px solid var(--border-strong)}
 #cIconPreview{cursor:pointer}
 .iconMsg{font-size:12px;color:var(--danger-text);min-height:14px;margin:8px 0 0}
 
-.svcSep{flex:none;width:24px;height:1px;background:var(--border-strong);margin:7px auto;border-radius:1px}
+.svcSep{flex:none;width:40px;height:2px;background:var(--border-dash);margin:7px auto;border-radius:1px}
 .svcSep[data-group]{cursor:context-menu}
 .svcSep[data-group]:hover{background:var(--accent)}
 #quickPanel{width:min(480px,calc(100vw - 108px))}
@@ -310,27 +448,45 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .tileIcon .svgIcon,.tileIcon .txtIcon{width:auto;height:auto}
 .swatches{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .swatch{width:28px;height:28px;border-radius:8px;border:1px solid var(--border-strong);cursor:pointer;padding:0}
+/* .swatch feedback (v0.16.10): hover darkens the border, not the
+   background — the colour is set as an inline style by
+   paintSwatches(), which outranks any stylesheet :hover background,
+   so a background rule would be a no-op. :active scale rides the
+   shared press rule below. */
+.swatch:hover{border-color:var(--muted)}
 .swatch.sel{outline:2px solid var(--accent);outline-offset:2px}
 .colorRow{margin-top:12px;font-size:13px;color:var(--muted)}
 
-.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#settingsBtn,.swatch,.glyphBtn,.panel button,.pickerFoot button,.customRow button,.imgRow button{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
-.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#settingsBtn:active,.zoomCtl button:active,.linkBtns button:active,.panel button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active{transform:scale(.98)}
+/* Press feedback (v0.16.8, A1 langkah 1): one pattern for every
+   pressable control — scale(.98) on :active, with the short transform
+   transition above. Controls that had a hover state but no press
+   feedback (.dlActBtn, .dlIconBtn, .popItem, .qRow, .glyphBtn,
+   .iconModes button, .permSeg button, .mgAddGroup, .setNavItem,
+   .inboxRow.clickable) now share it. Text links (.dlNameLink,
+   .lockLink), drag controls (.mgGrip, #splitDivider) and disabled
+   controls keep their existing behaviour by design.
+   Press background (v0.16.10, temuan tes Agung): the scale alone is
+   invisible on small square chrome controls (under 1px at 30–48px),
+   so the six sidebar/topbar controls below also darken to --pressed
+   on :active — the same pattern .btnGhost:active already uses.
+   Scale is kept; the background-color transition above covers it. */
+.svc,.tile,.toolBtn,.btnGhost,.btnPrimary,.btnDanger,.mgAct,.mgFormBtns button,.zoomCtl button,.linkBtns button,.compBtn,#addBtn,#parkedBtn,#settingsBtn,#lockBtn,.swatch,.glyphBtn,.pickerFoot button,.customRow button,.imgRow button,.dlActBtn,.dlIconBtn,.popItem,.qRow,.iconModes button,.permSeg button,.mgAddGroup,.setNavItem,.inboxRow.clickable{transition:background-color .12s ease,color .12s ease,border-color .12s ease,transform .12s ease}
+.svc:active,.tile:active,.toolBtn:active,.compBtn:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.zoomCtl button:active,.linkBtns button:active,.pickerFoot button:active,.mgAct:active,.mgFormBtns button:active,.customRow button:active,.glyphBtn:active,.dlActBtn:active,.dlIconBtn:active,.popItem:active,.qRow:active,.iconModes button:active,.permSeg button:active,.mgAddGroup:active,.setNavItem:active,.inboxRow.clickable:active,.swatch:active,.imgRow button:active{transform:scale(.98)}
+.svc:active,#addBtn:active,#parkedBtn:active,#settingsBtn:active,#lockBtn:active,.toolBtn:active,.zoomCtl button:active,.linkBtns button:active{background:var(--pressed)}
 /* Exit states (v0.8.6): closePanels() adds .closing for one short
    beat before [hidden] lands, so dismissal is faster than entry
    (110ms vs 160-180ms) instead of an instant vanish. These rules
    sit after the entrance rules on purpose: same specificity, so
    source order decides while both match. */
 .picker.closing{animation:pickerOut .11s var(--ease-out) forwards}
+#quickPanel.closing{animation:none}
 @keyframes pickerOut{from{opacity:1;transform:translate(-50%,-50%) translateY(0) scale(1)}to{opacity:0;transform:translate(-50%,-50%) translateY(4px) scale(.97)}}
-.panel.closing{animation:panelOut .11s var(--ease-out) forwards}
-@keyframes panelOut{from{opacity:1;transform:translateY(0)}to{opacity:0;transform:translateY(4px)}}
 .popMenu.closing{animation:popOut .11s var(--ease-out) forwards}
 @keyframes popOut{from{opacity:1;transform:scale(1)}to{opacity:0;transform:scale(.96)}}
 .drawer.closing{animation:drawerOut .11s var(--ease-out) forwards}
 @keyframes drawerOut{from{opacity:1;transform:translateX(0)}to{opacity:0;transform:translateX(10px)}}
-#toast.closing{animation:toastOut .1s var(--ease-out) forwards}
-@keyframes toastOut{from{opacity:1;transform:translate(-50%,-50%) translateY(0)}to{opacity:0;transform:translate(-50%,-50%) translateY(-4px)}}
-@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+#toast.closing{opacity:0;transform:translate(-50%,-50%) translateY(-4px);transition-duration:.1s}
+@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 
 #editPanel{width:min(560px,calc(100vw - 108px))}
 #confirmPanel{width:min(400px,calc(100vw - 108px))}
@@ -355,9 +511,6 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .updateDot[hidden]{display:none}
 .confirmBody{font-size:13px;color:var(--text-2);line-height:1.55;margin:12px 0 4px}
 .adblockToggleRow{font-size:13px;color:var(--text)}
-.adblockMeta{display:flex;flex-direction:column;gap:6px;margin:14px 0}
-.adblockMeta div{display:flex;justify-content:space-between;font-size:13px}
-.adblockMeta span{color:var(--muted)}
 
 /* First-open permission dialog (v0.8.8): one centred modal, three
    Izinkan/Tolak segmented rows in the edit dialog's pill style. */
@@ -387,12 +540,21 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgGroupHead.empty{color:var(--faint)}
 .mgGroupName{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mgGroupTag{font-size:10px;font-weight:600;padding:2px 8px;border-radius:99px;border:1px solid var(--border-strong);color:var(--faint);white-space:nowrap}
+/* Group header actions (v0.17.0 follow-up): rename + move buttons
+   on the header, reusing .mgAct. Dimmed until the header is
+   hovered or focused, always full on coarse pointers; disabled
+   buttons stay dimmed. */
+.mgGroupActs{margin-left:auto;display:flex;gap:2px;flex:none}
+.mgGroupActs .mgAct{width:24px;height:24px;opacity:.45}
+.mgGroupHead:hover .mgGroupActs .mgAct:not([disabled]),.mgGroupHead:focus-within .mgGroupActs .mgAct:not([disabled]){opacity:1}
+.mgGroupActs .mgAct[disabled]{opacity:.3}
+@media (pointer:coarse){.mgGroupActs .mgAct{opacity:1}}
 .mgDropSlot{border:1.5px dashed var(--border-strong);border-radius:12px;min-height:56px;display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:12px;padding:10px 12px;text-align:center}
 .mgDropSlot.dropTarget{border-color:var(--accent);color:var(--accent);background:var(--accent-dim)}
-.mgAddGroup{width:100%;padding:9px;border-radius:10px;border:1px dashed #3a3d46;background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.mgAddGroup{width:100%;padding:9px;border-radius:10px;border:1px dashed var(--border-dash);background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .mgAddGroup:hover{background:var(--raised);color:var(--text)}
-.popItem[aria-disabled="true"]{opacity:.45;cursor:default}
-.popItem[aria-disabled="true"]:hover{background:transparent}
+.popItem:disabled{opacity:.45;cursor:default}
+.popItem:disabled:hover{background:transparent}
 
 /* Split view (v0.9.0): the top-bar toggle shows its on state
    like the bell's modes; the divider strip is rendered by this
@@ -460,21 +622,68 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .setNavItem.sel{background:var(--accent-dim);color:var(--accent)}
 .setNavItem svg{flex:none}
 .settingsContent{flex:1;min-width:0;min-height:0;display:flex}
-.setSection{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;padding:14px 2px 0 16px}
+.setSection{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;padding:20px 8px 0 20px}
 .setSection[hidden]{display:none}
-.setSection h3{margin:0 0 10px;font-size:15px;font-weight:600}
+.setSection h3{margin:0 0 10px;font-size:16px;font-weight:600}
 .setSecHead{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
 .setSecHead h3{margin:0}
 .setSecHead button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 .setScroll{overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;padding-right:4px}
 .setGroup{margin-bottom:20px}
 .setLabel{font-size:13px;font-weight:600;margin-bottom:4px}
+/* Collapsible settings groups (v0.16.11, fix perapian UI): the group
+   title is a real button; its body folds with a grid-rows transition
+   (0fr = folded, 1fr = open). The chevron is a CSS border triangle
+   (no emoji): it points right when folded, down when open. */
+.setGroupHead{display:flex;align-items:center;gap:8px;width:100%;padding:10px 12px;margin:0 0 4px;border:0;border-radius:8px;background:transparent;color:var(--text);font-family:inherit;font-size:14px;text-align:left;cursor:pointer}
+.setGroupHead:hover{background:var(--hover)}
+.setGroupHead:active{background:var(--pressed)}
+.setGroupChev{flex:none;width:0;height:0;border-top:5px solid transparent;border-bottom:5px solid transparent;border-left:6px solid var(--muted);transition:transform .18s ease}
+.setGroup[data-open="true"] .setGroupChev{transform:rotate(90deg)}
+.setGroupBody{display:grid;grid-template-rows:1fr;transition:grid-template-rows .18s var(--ease-out),visibility 0s}
+.setGroupInner{overflow:hidden;min-height:0}
+.setGroup[data-open="false"] .setGroupBody{grid-template-rows:0fr;visibility:hidden;transition:grid-template-rows .18s var(--ease-out),visibility 0s linear .18s}
+@media (prefers-reduced-motion: reduce){
+  .setGroupChev,.setGroupBody{transition:none}
+}
 .setHelp{font-size:12px;color:var(--muted);line-height:1.55;margin:4px 0 8px}
-.setRow{display:flex;align-items:center;gap:10px}
+.setRow{display:flex;align-items:center;gap:16px}
 .setBtnRow{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
 .setBtnRow button{padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 .setBtnRow #importBtn{margin-right:0}
-.setSection .mgSettings{border-bottom:0;margin-bottom:0;padding-top:2px}
+.setSection .mgSettings{border-bottom:0;margin-bottom:0;padding-top:2px;flex-direction:column}
+/* v0.16.13: bahasa visual mockup Pengaturan (revisi Gemini).
+   Kartu datar untuk Tampilan/Adblock, pil status Mode Senyap,
+   kotak inset formulir PIN — semua dipetakan ke token asli,
+   tanpa token baru. */
+.setCard{background:var(--chrome);border:1px solid var(--border-strong);border-radius:10px;padding:14px 18px 16px;display:flex;flex-direction:column;gap:14px}
+.setCard .mgSetItem + .mgSetItem{border-top:1px solid var(--border);padding-top:14px}
+.setCard .setRow + .setRow{border-top:1px solid var(--border);padding-top:14px}
+.setCard .setRow{justify-content:space-between}
+.statusPill{display:inline-block;align-self:flex-start;font-size:12px;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--raised);border:1px solid var(--border-strong);color:var(--muted)}
+/* S9 (v0.17.2): the pill's active variant — the state is visible
+   at a glance instead of only in the text. */
+.statusPill.on{background:var(--accent-dim);color:var(--accent)}
+.pinFormBox{background:var(--raised);border:1px solid var(--border-strong);border-radius:10px;padding:12px}
+/* S8 (v0.17.2): PIN inputs get the app's input style (like
+   .mgForm input) instead of the browser default. The dead
+   .panel rules that used to carry the generic input style are
+   gone (see the .panel removal above). */
+.pinFormBox input{padding:8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text)}
+/* v0.16.14: saklar ala mockup di panel Pengaturan (koreksi K1, 6 Des:
+   Agung suka saklar Gemini). Checkbox native dipertahankan di balik
+   visual saklar, jadi wiring .checked di main.js tidak berubah. */
+/* S10 (v0.17.2): the same switch pattern in the Edit dialog —
+   the selectors below cover .setSection (Settings) and
+   .editToggles (Edit dialog) alike. */
+.setSection .mgSetItem input[type="checkbox"],.editToggles .mgSetItem input[type="checkbox"]{position:absolute;width:1px;height:1px;opacity:0;margin:0}
+.setSection .switchVisual,.editToggles .switchVisual{position:relative;width:40px;height:22px;flex:none;border-radius:99px;border:1px solid var(--border-strong);background:var(--raised);transition:background 160ms var(--ease-out),border-color 160ms var(--ease-out)}
+.setSection .switchVisual::after,.editToggles .switchVisual::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform 160ms var(--ease-out),background 160ms var(--ease-out)}
+.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:checked ~ .switchVisual{background:var(--accent);border-color:var(--accent)}
+.setSection .mgSetItem input[type="checkbox"]:checked ~ .switchVisual::after,.editToggles .mgSetItem input[type="checkbox"]:checked ~ .switchVisual::after{transform:translateX(18px);background:var(--on-accent)}
+.setSection .mgSetItem input[type="checkbox"]:focus-visible ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:focus-visible ~ .switchVisual{outline:2px solid var(--accent);outline-offset:2px}
+.setSection .mgSetItem input[type="checkbox"]:disabled ~ .switchVisual,.editToggles .mgSetItem input[type="checkbox"]:disabled ~ .switchVisual{opacity:.45;cursor:not-allowed}
+.setSection .mgSetItem{font-size:13px}
 .setSection .manageList{margin-bottom:2px}
 .comingSoon{border:1px solid var(--border);border-radius:12px;padding:12px 14px}
 .soonRow{display:flex;flex-direction:column;gap:2px;padding:9px 0 2px;border-top:1px solid var(--border);margin-top:9px}
@@ -504,10 +713,10 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
    are hidden from Rust while it is up. */
 #lockScreen{position:fixed;inset:0;background:var(--bg);z-index:90;display:flex;align-items:center;justify-content:center}
 #lockScreen[hidden]{display:none}
-.lockCard{display:flex;flex-direction:column;align-items:center;gap:12px;width:min(320px,calc(100vw - 48px));max-height:calc(100vh - 48px);overflow-y:auto;padding:24px 0;text-align:center}
+.lockCard{display:flex;flex-direction:column;align-items:center;gap:12px;width:min(320px,calc(100vw - 48px));max-height:calc(100vh - 48px);overflow-y:auto;overscroll-behavior:contain;padding:24px 0;text-align:center}
 .lockCard .naTile{margin:0}
 .lockCard h1{font-size:20px;margin:0}
-#lockPin{width:200px;padding:10px 14px;font-size:18px;text-align:center;letter-spacing:6px}
+#lockPin{width:200px;padding:10px 14px;font-size:18px;text-align:center;letter-spacing:6px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg);color:var(--text)}
 #lockPin.shake{animation:shakeX .3s ease}
 @keyframes shakeX{0%,100%{transform:translateX(0)}25%{transform:translateX(-7px)}50%{transform:translateX(6px)}75%{transform:translateX(-3px)}}
 .lockMsg{font-size:12.5px;color:var(--danger-text);line-height:1.5;margin:0;min-height:0}
@@ -522,7 +731,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
   #lockPin.shake{animation:none}
 }
 
-/* Sodium AI Agent drawer + settings (v0.17.0 Fase 1) */
+/* Sodium AI Agent drawer + settings */
 #agentBtn{position:relative}
 .agentStatusBar{display:flex;align-items:center;gap:8px;padding:8px 16px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted);flex:none}
 .agentDot{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
@@ -565,4 +774,3 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .agentCodeCopy{padding:3px 8px;border-radius:6px;border:1px solid var(--border-strong);background:var(--raised);color:var(--text);font:inherit;font-size:11px;font-weight:600;cursor:pointer}
 .agentCodeCopy:hover{background:var(--hover);border-color:var(--accent);color:var(--accent)}
 .agentCode{margin:0;padding:8px 10px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--text);user-select:text}
-

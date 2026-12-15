@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -9,6 +9,14 @@ use crate::AppState;
 
 const MAX_HISTORY: usize = 100;
 const MAX_ITERATIONS: usize = 10;
+
+const MAX_MEMORIES: usize = 200;
+const MAX_MEMORY_TEXT: usize = 200;
+const MAX_RECALL: usize = 5;
+const MAX_CSV_ROWS: usize = 50;
+const MAX_CSV_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CELL_CHARS: usize = 100;
+const MAX_TABLE_CHARS: usize = 12_000;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -78,6 +86,17 @@ pub struct AgentSecrets {
     pub tg_token: String,
     #[serde(default)]
     pub api_key: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AgentMemory {
+    pub id: String,
+    pub text: String,
+    pub tags: Vec<String>,
+    pub importance: u8,
+    pub created: u64,
+    pub updated: u64,
+    pub used: u64,
 }
 
 fn load_secrets_from_store(app: &AppHandle) -> AgentSecrets {
@@ -178,6 +197,519 @@ fn save_history_to_disk(app: &AppHandle, history: &[AgentMessage]) {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
+}
+
+// ============================================================================
+// Memori agent semantik (SQLite + embeddings lokal)
+// ----------------------------------------------------------------------------
+// Penyimpanan: SQLite `agent_memory.sqlite` di folder data aplikasi — BUKAN
+// di CFG_KEYS, supaya tidak ikut ter-ekspor bersama konfigurasi.
+// - Tabel `memories`: teks, tags (JSON), importance, created/updated/used,
+//   dan vektor embedding 384-dim sebagai BLOB (NULL kalau belum di-embed).
+// - Tabel FTS5 `memories_fts` (sinkron via trigger) untuk pencarian kata
+//   kunci; kalau build SQLite ini tidak mengaktifkan FTS5, recall jatuh
+//   kembali ke pencocokan substring (lihat `recall_memories`).
+// - Migrasi: kalau `agent_memory.json` lama masih ada dan tabel masih
+//   kosong, isinya diimpor sekali lalu file JSON diganti nama menjadi
+//   `agent_memory.json.migrated`. File JSON tidak lagi ditulis.
+// ----------------------------------------------------------------------------
+// Embedding: fastembed (ONNX Runtime) + all-MiniLM-L6-v2 quantized
+// (`EmbeddingModel::AllMiniLML6V2Q`, ~23 MB, 384-dim). Model diunduh
+// sekali dari Hugging Face saat pertama dipakai ke folder data aplikasi
+// (`agent_embeddings/`, via `with_cache_dir`), lalu dipakai dari cache
+// (tidak pernah diunduh ulang). Integritas file model diperiksa dengan
+// SHA-256 (lihat `verify_embedding_cache`): hash dicatat di sidecar
+// `.sha256` saat unduhan pertama berhasil (integritas unduhan itu
+// sendiri sudah diverifikasi fastembed/hf-hub); kalau hash berubah di
+// kemudian hari, file dihapus dan diunduh ulang saat init berikutnya.
+// - Model bisa diganti: ubah `embed_model()` (mis. ke
+//   `EmbeddingModel::MultilingualE5Small`, intfloat/multilingual-e5-small,
+//   ~113 MB quantized, 384-dim, lebih baik untuk teks Indonesia) —
+//   PERHATIAN: vektor tersimpan itu spesifik-model; ganti model berarti
+//   kolom `embedding` harus dihitung ulang (baris lama di-backfill
+//   otomatis, tapi skor lama dan baru tidak sebanding selama transisi).
+// - Kalau model tidak bisa dimuat (mis. offline saat pertama jalan),
+//   memori tetap bekerja: recall hanya memakai FTS5 dan embedding diisi
+//   belakangan (backfill) begitu model tersedia.
+// ============================================================================
+
+/// Model embedding default. Ganti satu fungsi ini untuk ganti model
+/// (lihat catatan di atas; MultilingualE5Small juga 384-dim).
+fn embed_model() -> fastembed::EmbeddingModel {
+    fastembed::EmbeddingModel::AllMiniLML6V2Q
+}
+
+/// Dimensi vektor model di atas.
+const EMBED_DIM: usize = 384;
+/// Ambang cosine similarity minimum supaya memori lolos hanya dari
+/// kemiripan makna (tanpa cocok kata kunci).
+const MIN_COSINE: f32 = 0.35;
+/// Bobot skor gabungan (FTS5 + vektor) saat recall.
+const W_FTS: f32 = 0.5;
+const W_VEC: f32 = 0.5;
+/// Bonus importance (1..=3) pada skor gabungan.
+const W_IMPORTANCE: f32 = 0.05;
+/// Berapa memori tanpa embedding yang di-backfill per panggilan recall.
+const BACKFILL_BATCH: usize = 20;
+
+/// Embedder dipakai ulang selama proses berjalan (sekali init, lalu cache).
+static EMBEDDER: OnceLock<Mutex<Option<Arc<Mutex<fastembed::TextEmbedding>>>>> =
+    OnceLock::new();
+
+fn memory_db_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("agent_memory.sqlite"))
+}
+
+fn embedding_cache_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("agent_embeddings"))
+}
+
+fn memory_file_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("agent_memory.json"))
+}
+
+struct MemoryDb {
+    conn: rusqlite::Connection,
+    fts_ok: bool,
+}
+
+fn open_memory_db(app: &AppHandle) -> Result<MemoryDb, String> {
+    let Some(path) = memory_db_path(app) else {
+        return Err("Folder data aplikasi tidak tersedia.".to_string());
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS memories (
+            id TEXT PRIMARY KEY,
+            text TEXT NOT NULL,
+            tags TEXT NOT NULL,
+            importance INTEGER NOT NULL DEFAULT 2,
+            created INTEGER NOT NULL,
+            updated INTEGER NOT NULL,
+            used INTEGER NOT NULL DEFAULT 0,
+            embedding BLOB
+        );",
+    )
+    .map_err(|e| e.to_string())?;
+    // FTS5: kalau build SQLite ini tidak mengaktifkannya, lanjut tanpa FTS
+    // (recall memakai fallback substring).
+    let fts_ok = conn
+        .execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, tags, content='memories', content_rowid='rowid');
+             CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+               INSERT INTO memories_fts(rowid, text, tags) VALUES (new.rowid, new.text, new.tags);
+             END;
+             CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+               INSERT INTO memories_fts(memories_fts, rowid, text, tags) VALUES ('delete', old.rowid, old.text, old.tags);
+             END;
+             CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+               INSERT INTO memories_fts(memories_fts, rowid, text, tags) VALUES ('delete', old.rowid, old.text, old.tags);
+               INSERT INTO memories_fts(rowid, text, tags) VALUES (new.rowid, new.text, new.tags);
+             END;",
+        )
+        .is_ok();
+    let mut db = MemoryDb { conn, fts_ok };
+    migrate_json_memories(app, &mut db);
+    Ok(db)
+}
+
+/// Impor sekali `agent_memory.json` lama ke SQLite (kalau tabel masih
+/// kosong), lalu ganti nama file JSON supaya tidak diimpor dua kali.
+fn migrate_json_memories(app: &AppHandle, db: &mut MemoryDb) {
+    let count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+        .unwrap_or(0);
+    if count > 0 {
+        return;
+    }
+    let Some(path) = memory_file_path(app) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(rows) = serde_json::from_str::<Vec<AgentMemory>>(&text) else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    for m in &rows {
+        let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string());
+        let _ = db.conn.execute(
+            "INSERT OR IGNORE INTO memories (id, text, tags, importance, created, updated, used, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+            rusqlite::params![m.id, m.text, tags, m.importance, m.created, m.updated, m.used],
+        );
+    }
+    let _ = std::fs::rename(&path, path.with_extension("json.migrated"));
+}
+
+/// Muat semua memori beserta vektornya (maks 200 baris, murah).
+fn db_all_memories(db: &MemoryDb) -> Vec<(i64, AgentMemory, Option<Vec<f32>>)> {
+    let mut stmt = match db.conn.prepare(
+        "SELECT rowid, id, text, tags, importance, created, updated, used, embedding FROM memories",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let rows = match stmt.query_map([], |r| {
+        let tags_json: String = r.get(3)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        let emb: Option<Vec<u8>> = r.get(8)?;
+        Ok((
+            r.get::<_, i64>(0)?,
+            AgentMemory {
+                id: r.get(1)?,
+                text: r.get(2)?,
+                tags,
+                importance: r.get(4)?,
+                created: r.get(5)?,
+                updated: r.get(6)?,
+                used: r.get(7)?,
+            },
+            emb.and_then(|b| blob_to_vec(&b)),
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return Vec::new(),
+    };
+    rows.flatten().collect()
+}
+
+/// Tolak penyimpanan secret ke memori. Token/API key tetap hanya
+/// boleh hidup terenkripsi DPAPI (lihat AgentSecrets).
+fn looks_like_secret(text: &str) -> bool {
+    let low = text.to_lowercase();
+    [
+        "api_key", "apikey", "api-key", "api key", "token", "secret", "password", "passwd",
+        "sk-", "bearer", "tg_token", "private key",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+fn memory_words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// Cari file model ONNX terkuantisasi di bawah cache dir (layout hf-hub).
+fn find_model_onnx(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p
+                .file_name()
+                .map(|n| n == "model_quantized.onnx")
+                .unwrap_or(false)
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn sha256_hex(path: &std::path::Path) -> Option<String> {
+    use sha2::Digest;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        use std::io::Read;
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(hex_encode(&h.finalize()))
+}
+
+/// Periksa integritas file model yang sudah terunduh.
+/// - Tidak ada file model -> Ok (fastembed akan mengunduh).
+/// - Ada file + sidecar cocok -> Ok.
+/// - Ada file tanpa sidecar -> tulis sidecar (pin hash unduhan pertama;
+///   integritas unduhan itu sendiri sudah diverifikasi fastembed/hf-hub).
+/// - Ada file + sidecar tidak cocok -> hapus file (diunduh ulang saat init).
+fn verify_embedding_cache(dir: &std::path::Path) -> Result<(), String> {
+    let Some(model) = find_model_onnx(dir) else {
+        return Ok(());
+    };
+    let sidecar = dir.join("model_quantized.onnx.sha256");
+    let Some(hash) = sha256_hex(&model) else {
+        return Ok(());
+    };
+    match std::fs::read_to_string(&sidecar) {
+        Ok(pinned) if pinned.trim() == hash => Ok(()),
+        Ok(_) => {
+            let _ = std::fs::remove_file(&model);
+            Ok(())
+        }
+        Err(_) => {
+            let _ = std::fs::write(&sidecar, &hash);
+            Ok(())
+        }
+    }
+}
+
+/// Muat embedder (diunduh sekali dari Hugging Face saat pertama dipakai,
+/// lalu dari cache). Mengembalikan None kalau model tidak bisa dimuat
+/// (mis. offline) — pemanggil harus lanjut tanpa vektor, bukan gagal.
+fn get_embedder(
+    app: &AppHandle,
+) -> Option<Arc<Mutex<fastembed::TextEmbedding>>> {
+    let cell = EMBEDDER.get_or_init(|| Mutex::new(None));
+    let mut slot = match cell.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(m) = slot.as_ref() {
+        return Some(m.clone());
+    }
+    let dir = embedding_cache_dir(app)?;
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = verify_embedding_cache(&dir);
+    let model = fastembed::TextEmbedding::try_new(
+        fastembed::InitOptions::new(embed_model())
+            .with_cache_dir(dir.clone())
+            .with_show_download_progress(true),
+    )
+    .ok()?;
+    // Catat hash model yang baru terunduh (atau yang sudah ada).
+    let _ = verify_embedding_cache(&dir);
+    let arc = Arc::new(Mutex::new(model));
+    *slot = Some(arc.clone());
+    Some(arc)
+}
+
+fn vec_to_blob(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for f in v {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+fn blob_to_vec(b: &[u8]) -> Option<Vec<f32>> {
+    if b.len() != EMBED_DIM * 4 || b.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let (mut dot, mut na, mut nb) = (0f32, 0f32, 0f32);
+    for i in 0..a.len() {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = (na * nb).sqrt();
+    if denom == 0.0 {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
+/// Embed beberapa teks sebagai `passage:` (dokumen). None kalau gagal.
+fn embed_texts(
+    model: &Mutex<fastembed::TextEmbedding>,
+    texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
+    let docs: Vec<String> = texts.iter().map(|t| format!("passage: {t}")).collect();
+    let guard = model.lock().ok()?;
+    guard.embed(docs, None).ok()
+}
+
+/// Embed satu query sebagai `query:`. None kalau gagal.
+fn embed_query(model: &Mutex<fastembed::TextEmbedding>, query: &str) -> Option<Vec<f32>> {
+    let guard = model.lock().ok()?;
+    guard
+        .embed(vec![format!("query: {query}")], None)
+        .ok()
+        .and_then(|v| v.into_iter().next())
+}
+
+/// Isi embedding untuk memori yang masih NULL (maks 20 per panggilan).
+fn backfill_embeddings(db: &MemoryDb, model: &Mutex<fastembed::TextEmbedding>) {
+    let mut stmt = match db.conn.prepare(
+        "SELECT id, text FROM memories WHERE embedding IS NULL LIMIT ?1",
+    ) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let rows: Vec<(String, String)> = match stmt.query_map(
+        rusqlite::params![BACKFILL_BATCH as i64],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    ) {
+        Ok(rows) => rows.flatten().collect(),
+        Err(_) => return,
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let texts: Vec<String> = rows.iter().map(|(_, t)| t.clone()).collect();
+    let Some(vecs) = embed_texts(model, &texts) else {
+        return;
+    };
+    for ((id, _), v) in rows.iter().zip(vecs.iter()) {
+        let _ = db.conn.execute(
+            "UPDATE memories SET embedding = ?1 WHERE id = ?2",
+            rusqlite::params![vec_to_blob(v), id],
+        );
+    }
+}
+
+/// Rowid memori yang cocok FTS5 (kata kunci). Set kosong kalau FTS
+/// tidak tersedia atau tidak ada kata kunci.
+fn fts_match_rowids(db: &MemoryDb, query: &str) -> HashSet<i64> {
+    if !db.fts_ok {
+        return HashSet::new();
+    }
+    let words = memory_words(query);
+    if words.is_empty() {
+        return HashSet::new();
+    }
+    // MATCH 'w1 OR w2' — tiap kata dikutip supaya karakter khusus aman.
+    let match_q: String = words
+        .iter()
+        .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut stmt = match db
+        .conn
+        .prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?1")
+    {
+        Ok(s) => s,
+        Err(_) => return HashSet::new(),
+    };
+    let rows = match stmt.query_map(rusqlite::params![match_q], |r| r.get::<_, i64>(0)) {
+        Ok(rows) => rows,
+        Err(_) => return HashSet::new(),
+    };
+    rows.flatten().collect()
+}
+
+/// Cari memori yang relevan dengan query secara hybrid: FTS5 (kata kunci)
+/// + cosine similarity vektor embedding (makna). Mengembalikan maks
+/// `limit` memori; tiap yang terambil dihitung pemakaiannya (`used`)
+/// supaya yang sering dipakai lebih awet.
+fn recall_memories(app: &AppHandle, query: &str, limit: usize) -> Vec<AgentMemory> {
+    let Ok(db) = open_memory_db(app) else {
+        return Vec::new();
+    };
+    let qwords = memory_words(query);
+    if qwords.is_empty() {
+        return Vec::new();
+    }
+    // Backfill embedding dulu supaya skor vektor memakai data terbaru.
+    let embedder = get_embedder(app);
+    if let Some(model) = &embedder {
+        backfill_embeddings(&db, model);
+    }
+    let all = db_all_memories(&db);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let qvec: Option<Vec<f32>> = embedder
+        .as_ref()
+        .and_then(|m| embed_query(m, query));
+    let fts_hits = fts_match_rowids(&db, query);
+    let mut scored: Vec<(f32, AgentMemory)> = Vec::new();
+    for (rowid, m, emb) in &all {
+        let fts_hit = if db.fts_ok {
+            fts_hits.contains(rowid)
+        } else {
+            // Fallback tanpa FTS5: cocok substring seperti implementasi lama.
+            let text_l = m.text.to_lowercase();
+            let tags_l: Vec<String> = m.tags.iter().map(|t| t.to_lowercase()).collect();
+            qwords.iter().any(|w| {
+                text_l.contains(w.as_str())
+                    || tags_l.iter().any(|t| t.contains(w.as_str()))
+            })
+        };
+        let vec_score = match (&qvec, emb) {
+            (Some(q), Some(e)) => cosine(q, e).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        if !fts_hit && vec_score < MIN_COSINE {
+            continue;
+        }
+        let score = W_FTS * if fts_hit { 1.0 } else { 0.0 }
+            + W_VEC * vec_score
+            + W_IMPORTANCE * m.importance as f32;
+        scored.push((score, m.clone()));
+    }
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.1.updated.cmp(&a.1.updated))
+    });
+    let top: Vec<AgentMemory> = scored.into_iter().take(limit).map(|(_, m)| m).collect();
+    if !top.is_empty() {
+        for m in &top {
+            let _ = db.conn.execute(
+                "UPDATE memories SET used = used + 1 WHERE id = ?1",
+                rusqlite::params![m.id],
+            );
+        }
+    }
+    top
+}
+
+/// Blok fakta pendek (maks 5) untuk disuntikkan ke konteks tugas.
+/// Mengembalikan string kosong kalau tidak ada yang cocok.
+fn memory_context_block(app: &AppHandle, query: &str) -> String {
+    let found = recall_memories(app, query, MAX_RECALL);
+    if found.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for m in found {
+        out.push_str(&format!("- {}\n", m.text));
+    }
+    out
 }
 
 fn skills_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
@@ -298,6 +830,19 @@ fn url_host(url: &str) -> Option<String> {
     parse_http_url(url)
         .ok()
         .map(|p| p.host.trim_start_matches("www.").to_lowercase())
+}
+
+/// Exact-or-dot domain match: `web.whatsapp.com` matches
+/// `whatsapp.com`, but `evilwhatsapp.com` does not. A bare
+/// `ends_with` suffix check would let look-alike hosts through.
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    !host.is_empty()
+        && !domain.is_empty()
+        && (host == domain
+            || host
+                .strip_suffix(domain)
+                .map(|prefix| prefix.ends_with('.'))
+                .unwrap_or(false))
 }
 
 #[cfg(windows)]
@@ -597,6 +1142,79 @@ pub fn tg_send_multipart(
     Ok(())
 }
 
+/// Ensure the service's webview exists and return it, creating it
+/// through `create_service_webview` when missing.
+///
+/// Agent tools can run on any thread, so creation goes through
+/// `run_on_main_thread`. The body mirrors the discipline of
+/// `start_service_hidden` / `split_set_companion`: the
+/// `lifecycle` lock, valid id/url, evict down to the live limit
+/// when the service is not pinned, zoom + park + bridge attach,
+/// and MRU newest-first (`retain` + `insert(0)`). This replaces
+/// the old feature branch's `ensure_service_webview` helper.
+fn ensure_agent_webview(
+    app: &AppHandle,
+    id: &str,
+    url: &str,
+) -> Result<tauri::Webview, String> {
+    let label = crate::label_for(id);
+    if let Some(wv) = app.get_webview(&label) {
+        return Ok(wv);
+    }
+    if !crate::valid_id(id) || !crate::valid_url(url) {
+        return Err("Layanan tidak valid".to_string());
+    }
+    let app_clone = app.clone();
+    let id_s = id.to_string();
+    let url_s = url.to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    app.run_on_main_thread(move || {
+        let res = (|| {
+            let state = app_clone.state::<AppState>();
+            let _lifecycle = state.lifecycle.lock().unwrap();
+            let lbl = crate::label_for(&id_s);
+            if app_clone.get_webview(&lbl).is_some() {
+                return Ok(());
+            }
+            let window = state
+                .main_window
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "main window missing".to_string())?;
+            if !state.pinned.lock().unwrap().contains(&id_s) {
+                let max = *state.max_alive.lock().unwrap();
+                if max > 0 {
+                    crate::evict_down_to(&app_clone, &state, max - 1);
+                }
+            }
+            crate::create_service_webview(&app_clone, &state, &window, &id_s, &url_s)?;
+            if let Some(wv) = app_clone.get_webview(&lbl) {
+                let z = state.zoom.lock().unwrap().get(&id_s).copied().unwrap_or(1.0);
+                let _ = wv.set_zoom(z);
+                crate::park_webview(&wv);
+            }
+            crate::ensure_bridge_attached(&app_clone, &state, &id_s);
+            {
+                let mut mru = state.alive_mru.lock().unwrap();
+                mru.retain(|l| l != &lbl);
+                mru.insert(0, lbl);
+            }
+            crate::layout_services(&app_clone, &state, &window);
+            crate::evict_over_limit(&app_clone, &state);
+            Ok(())
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| e.to_string())?;
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| "Timeout membuat webview layanan".to_string())??;
+    // Beri jeda singkat agar halaman awal mulai termuat
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    app.get_webview(&label)
+        .ok_or_else(|| "Webview layanan gagal dibuka".to_string())
+}
+
 #[cfg(windows)]
 fn capture_webview_png(app: &AppHandle, service_id: &str) -> Result<Vec<u8>, String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
@@ -606,7 +1224,7 @@ fn capture_webview_png(app: &AppHandle, service_id: &str) -> Result<Vec<u8>, Str
     use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 
     let svc = find_allowed_service(app, service_id)?;
-    let wv = crate::ensure_service_webview(app, &svc.id, &svc.url)?;
+    let wv = ensure_agent_webview(app, &svc.id, &svc.url)?;
 
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>();
     wv.with_webview(move |platform_wv| {
@@ -737,7 +1355,7 @@ fn eval_service_js(
     timeout_ms: u64,
 ) -> Result<String, String> {
     let svc = find_allowed_service(app, service_id)?;
-    let wv = crate::ensure_service_webview(app, &svc.id, &svc.url)?;
+    let wv = ensure_agent_webview(app, &svc.id, &svc.url)?;
 
     let (req_id, rx) = {
         let state = app.state::<AppState>();
@@ -892,7 +1510,9 @@ fn build_system_prompt(app: &AppHandle, services: &[AgentServiceInfo]) -> String
          1. Jika ada skill/SOP yang relevan (misalnya untuk create resi), panggil `read_skill` terlebih dahulu untuk mengikuti instruksinya.\n\
          2. Gunakan `scrape_structured` untuk membaca pesanan atau chat Shopee/Tokopedia, atau `scrape_text` untuk halaman umum.\n\
          3. Jangan pernah mengarang data pesanan/stok/chat; laporkan sesuai hasil scrape.\n\
-         4. Aksi yang mengubah data (click / type_text) akan meminta konfirmasi pengguna secara otomatis."
+         4. Aksi yang mengubah data (click / type_text) akan meminta konfirmasi pengguna secara otomatis.\n\
+         5. Jika pengguna menyampaikan fakta yang layak diingat (nama toko, preferensi, pola kerja), panggil `remember` (maks 200 karakter). Jangan pernah simpan token, API key, atau password ke memori.\n\
+         6. Untuk data tabel (CSV/Sheets), pakai `read_csv`/`read_sheet` dengan limit dan mode summary; jangan pernah minta seluruh isi file."
     )
 }
 
@@ -1081,6 +1701,89 @@ fn agent_tools_schema() -> serde_json::Value {
         {
             "type": "function",
             "function": {
+                "name": "remember",
+                "description": "Simpan fakta pendek tentang pengguna/toko (maks 200 karakter). Jangan simpan secret.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "Fakta singkat" },
+                        "tags": { "type": "string", "description": "Kata kunci, pisah koma (opsional)" },
+                        "importance": { "type": "integer", "description": "1-3, default 2 (opsional)" }
+                    },
+                    "required": ["text"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "recall_memories",
+                "description": "Cari memori tersimpan berdasarkan kata kunci dan kemiripan makna (maks 5).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Kata kunci pencarian" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "forget_memory",
+                "description": "Hapus satu memori berdasarkan id dari recall_memories.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "ID memori" }
+                    },
+                    "required": ["id"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_csv",
+                "description": "Baca file CSV lokal per halaman (maks 50 baris) atau ringkasannya.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Path file atau nama file di folder Unduhan" },
+                        "columns": { "type": "string", "description": "Nama kolom, pisah koma (opsional)" },
+                        "filter": { "type": "string", "description": "Teks yang harus ada di baris (opsional)" },
+                        "limit": { "type": "integer", "description": "Maks baris, default 50 (opsional)" },
+                        "offset": { "type": "integer", "description": "Mulai dari baris ke-n (opsional)" },
+                        "summary": { "type": "boolean", "description": "true = ringkasan saja (opsional)" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_sheet",
+                "description": "Baca Google Sheets lewat ekspor CSV, per halaman atau ringkasannya.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "URL atau ID Google Sheets" },
+                        "gid": { "type": "integer", "description": "ID tab (gid), default 0 (opsional)" },
+                        "columns": { "type": "string", "description": "Nama kolom, pisah koma (opsional)" },
+                        "filter": { "type": "string", "description": "Teks yang harus ada di baris (opsional)" },
+                        "limit": { "type": "integer", "description": "Maks baris, default 50 (opsional)" },
+                        "offset": { "type": "integer", "description": "Mulai dari baris ke-n (opsional)" },
+                        "summary": { "type": "boolean", "description": "true = ringkasan saja (opsional)" }
+                    },
+                    "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "request_confirm",
                 "description": "Minta konfirmasi pengguna sebelum melanjutkan aksi penting.",
                 "parameters": {
@@ -1229,6 +1932,291 @@ fn structured_scraper_js(scraper: &str) -> &'static str {
     }
 }
 
+// ============================================================================
+// Baca tabel (CSV / Google Sheets) hemat token — std-only, tanpa crate baru.
+// .xlsx TIDAK didukung: parsing .xlsx butuh ZIP+XML tanpa crate standar;
+// pengguna bisa Save-as-CSV atau memakai Google Sheets (read_sheet).
+// ============================================================================
+
+fn detect_csv_delim(first_line: &str) -> char {
+    let tabs = first_line.matches('\t').count();
+    let commas = first_line.matches(',').count();
+    let semicolons = first_line.matches(';').count();
+    // Indonesian Excel exports commonly use semicolons because
+    // commas are decimal separators. Only a strict majority wins;
+    // ties keep the historical comma fallback.
+    if semicolons > commas && semicolons >= tabs {
+        ';'
+    } else if tabs > commas {
+        '\t'
+    } else {
+        ','
+    }
+}
+
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first_line = text.lines().next().unwrap_or("");
+    let delim = detect_csv_delim(first_line);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else if c == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            row.push(std::mem::take(&mut field));
+        } else if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+        } else if c == '\n' {
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+        } else {
+            field.push(c);
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows.retain(|r| !(r.len() == 1 && r[0].trim().is_empty()));
+    rows
+}
+
+fn parse_decimal(s: &str) -> Option<f64> {
+    let t = s.trim().replace(' ', "");
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(v) = t.parse::<f64>() {
+        return Some(v);
+    }
+    // Format Indonesia: 1.234.567,89 -> 1234567.89 ; 12,5 -> 12.5
+    if t.contains(',') {
+        let norm = t.replace('.', "").replace(',', ".");
+        return norm.parse::<f64>().ok();
+    }
+    None
+}
+
+fn clip_cell(s: &str) -> String {
+    s.chars().take(MAX_CELL_CHARS).collect()
+}
+
+fn table_args(args: &serde_json::Value) -> (Vec<String>, String, usize, usize, bool) {
+    let columns: Vec<String> = args
+        .get("columns")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .split(',')
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let filter = args
+        .get("filter")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(MAX_CSV_ROWS as u64)
+        .clamp(1, MAX_CSV_ROWS as u64) as usize;
+    let offset = args
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let summary = args
+        .get("summary")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (columns, filter, limit, offset, summary)
+}
+
+/// Ubah baris CSV mentah jadi JSON ringkas + paginasi.
+/// Tidak pernah mengembalikan seluruh isi file: maks 50 baris,
+/// tiap sel maks 100 karakter, total maks ~12 KB.
+fn csv_table_output(
+    rows: Vec<Vec<String>>,
+    columns: &[String],
+    filter: &str,
+    limit: usize,
+    offset: usize,
+    summary: bool,
+) -> String {
+    if rows.is_empty() {
+        return "{\"error\":\"File kosong atau tidak ada baris data.\"}".to_string();
+    }
+    let headers: Vec<String> = rows[0].iter().map(|h| h.trim().to_string()).collect();
+    let mut data: Vec<Vec<String>> = rows.into_iter().skip(1).collect();
+    // Pilih kolom berdasarkan nama header (case-insensitive).
+    let mut col_idx: Vec<usize> = Vec::new();
+    if columns.is_empty() {
+        col_idx = (0..headers.len()).collect();
+    } else {
+        for want in columns {
+            if let Some(i) = headers.iter().position(|h| h.eq_ignore_ascii_case(want)) {
+                if !col_idx.contains(&i) {
+                    col_idx.push(i);
+                }
+            }
+        }
+        if col_idx.is_empty() {
+            return "{\"error\":\"Nama kolom tidak ditemukan di header.\"}".to_string();
+        }
+    }
+    let shown_headers: Vec<String> = col_idx.iter().map(|&i| headers[i].clone()).collect();
+    // Filter substring (case-insensitive) pada teks baris.
+    let filter_l = filter.to_lowercase();
+    if !filter_l.is_empty() {
+        data.retain(|r| r.join(" ").to_lowercase().contains(filter_l.as_str()));
+    }
+    let total = data.len();
+    if summary {
+        let mut numeric = serde_json::Map::new();
+        for &i in &col_idx {
+            let mut vals: Vec<f64> = Vec::new();
+            for r in &data {
+                if let Some(v) = r.get(i).and_then(|c| parse_decimal(c)) {
+                    vals.push(v);
+                }
+            }
+            if !vals.is_empty() {
+                let sum: f64 = vals.iter().sum();
+                let min = vals.iter().cloned().fold(f64::INFINITY, f64::min);
+                let max = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let avg = sum / vals.len() as f64;
+                numeric.insert(
+                    headers[i].clone(),
+                    serde_json::json!({
+                        "count": vals.len(),
+                        "sum": (sum * 100.0).round() / 100.0,
+                        "min": min,
+                        "max": max,
+                        "avg": (avg * 100.0).round() / 100.0
+                    }),
+                );
+            }
+        }
+        let sample: Vec<Vec<String>> = data
+            .iter()
+            .take(3)
+            .map(|r| {
+                col_idx
+                    .iter()
+                    .map(|&i| clip_cell(r.get(i).map(|s| s.as_str()).unwrap_or("")))
+                    .collect()
+            })
+            .collect();
+        let out = serde_json::json!({
+            "mode": "summary",
+            "total_rows": total,
+            "columns": shown_headers,
+            "numeric": numeric,
+            "sample_rows": sample
+        });
+        return serde_json::to_string(&out).unwrap_or_default();
+    }
+    let page: Vec<Vec<String>> = data
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|r| {
+            col_idx
+                .iter()
+                .map(|&i| clip_cell(r.get(i).map(|s| s.as_str()).unwrap_or("")))
+                .collect()
+        })
+        .collect();
+    let returned = page.len();
+    let has_more = offset + returned < total;
+    let out = serde_json::json!({
+        "mode": "rows",
+        "total_rows": total,
+        "returned": returned,
+        "offset": offset,
+        "has_more": has_more,
+        "columns": shown_headers,
+        "rows": page
+    });
+    let mut s = serde_json::to_string(&out).unwrap_or_default();
+    if s.len() > MAX_TABLE_CHARS {
+        s.truncate(MAX_TABLE_CHARS);
+    }
+    s
+}
+
+fn resolve_csv_path(app: &AppHandle, path: &str) -> Result<std::path::PathBuf, String> {
+    let p = std::path::Path::new(path.trim());
+    let full = if p.components().count() <= 1 {
+        // Nama file saja: cari di folder Unduhan (tempat write_file menyimpan).
+        let dl_dir = app.state::<AppState>().download_dir.lock().unwrap().clone();
+        let out_dir = if dl_dir.as_os_str().is_empty() {
+            app.path().download_dir().unwrap_or_else(|_| std::env::temp_dir())
+        } else {
+            dl_dir
+        };
+        out_dir.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let ext = full
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if !matches!(ext.as_str(), "csv" | "tsv" | "txt") {
+        return Err("Hanya file .csv / .tsv / .txt yang boleh dibaca.".to_string());
+    }
+    let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+    if size > MAX_CSV_BYTES {
+        return Err("File terlalu besar (maks 2 MB).".to_string());
+    }
+    Ok(full)
+}
+
+fn sheet_export_url(input: &str, gid: i64) -> Result<String, String> {
+    let s = input.trim();
+    let id = if let Some(pos) = s.find("/d/") {
+        s[pos + 3..].split('/').next().unwrap_or("").to_string()
+    } else if s.starts_with("http") {
+        return Err(
+            "URL Google Sheets tidak dikenali (harapkan tautan .../spreadsheets/d/<ID>/...)."
+                .to_string(),
+        );
+    } else {
+        s.split(['?', '#']).next().unwrap_or("").to_string()
+    };
+    if id.is_empty()
+        || id.len() > 100
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("ID atau URL Google Sheets tidak valid.".to_string());
+    }
+    Ok(format!(
+        "https://docs.google.com/spreadsheets/d/{id}/export?format=csv&gid={gid}"
+    ))
+}
 fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String {
     let svc_id = args
         .get("service_id")
@@ -1300,7 +2288,8 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
             let base_host = url_host(&svc.url).unwrap_or_default();
             let next_host = url_host(target_url).unwrap_or_default();
             if next_host.is_empty()
-                || (!next_host.ends_with(&base_host) && !base_host.ends_with(&next_host))
+                || (!host_matches_domain(&next_host, &base_host)
+                    && !host_matches_domain(&base_host, &next_host))
             {
                 return format!(
                     "ERROR: Navigasi ditolak — URL tujuan ({next_host}) di luar domain layanan ({base_host})"
@@ -1405,6 +2394,150 @@ fn execute_tool(app: &AppHandle, name: &str, args: &serde_json::Value) -> String
                 Ok(text) => text.chars().take(16_000).collect(),
                 Err(e) => format!("ERROR: Gagal membaca skill '{fname}': {e}"),
             }
+        }
+        "remember" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                return "ERROR: Teks memori kosong.".to_string();
+            }
+            if looks_like_secret(text) {
+                return "ERROR: Jangan simpan token, API key, atau password ke memori.".to_string();
+            }
+            let text: String = text.chars().take(MAX_MEMORY_TEXT).collect();
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .split(',')
+                .map(|t| t.trim().to_lowercase())
+                .filter(|t| !t.is_empty() && t.chars().count() <= 40)
+                .collect();
+            let importance = args
+                .get("importance")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2)
+                .clamp(1, 3) as u8;
+            let Ok(db) = open_memory_db(app) else {
+                return "ERROR: Gagal membuka database memori.".to_string();
+            };
+            let all = db_all_memories(&db);
+            if all.iter().any(|(_, m, _)| m.text == text) {
+                return "Sudah tersimpan sebelumnya.".to_string();
+            }
+            let id = format!("mem-{}-{}", now_ms(), all.len());
+            // Embed saat menyimpan (kalau model belum tersedia — mis. offline
+            // saat pertama jalan — vektor diisi belakangan via backfill).
+            let embedding: Option<Vec<u8>> = get_embedder(app)
+                .and_then(|m| embed_texts(&m, std::slice::from_ref(&text)))
+                .and_then(|v| v.into_iter().next())
+                .map(|v| vec_to_blob(&v));
+            let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+            let now = now_ms();
+            if db
+                .conn
+                .execute(
+                    "INSERT INTO memories (id, text, tags, importance, created, updated, used, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                    rusqlite::params![id, text, tags_json, importance, now, now, embedding],
+                )
+                .is_err()
+            {
+                return "ERROR: Gagal menyimpan memori.".to_string();
+            }
+            // Eviksi kalau melebihi batas (paling tidak penting / jarang
+            // dipakai / paling lama).
+            let count: i64 = db
+                .conn
+                .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+                .unwrap_or(0);
+            if count > MAX_MEMORIES as i64 {
+                let _ = db.conn.execute(
+                    "DELETE FROM memories WHERE id = (SELECT id FROM memories ORDER BY importance ASC, used ASC, updated ASC LIMIT 1)",
+                    [],
+                );
+            }
+            let total: i64 = db
+                .conn
+                .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+                .unwrap_or(0);
+            format!("Tersimpan ({}). Total memori: {}.", id, total)
+        }
+        "recall_memories" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let found = recall_memories(app, query, MAX_RECALL);
+            if found.is_empty() {
+                return "Tidak ada memori yang cocok.".to_string();
+            }
+            let items: Vec<serde_json::Value> = found
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id,
+                        "text": m.text,
+                        "tags": m.tags,
+                        "importance": m.importance,
+                        "used": m.used
+                    })
+                })
+                .collect();
+            serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+        }
+        "forget_memory" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let Ok(db) = open_memory_db(app) else {
+                return "ERROR: Gagal membuka database memori.".to_string();
+            };
+            let changed = db
+                .conn
+                .execute("DELETE FROM memories WHERE id = ?1", rusqlite::params![id])
+                .unwrap_or(0);
+            if changed == 0 {
+                return "ERROR: id memori tidak ditemukan.".to_string();
+            }
+            "Memori dihapus.".to_string()
+        }
+        "read_csv" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let full = match resolve_csv_path(app, path) {
+                Ok(p) => p,
+                Err(e) => return format!("ERROR: {e}"),
+            };
+            let bytes = match std::fs::read(&full) {
+                Ok(b) => b,
+                Err(e) => return format!("ERROR: Gagal membaca file: {e}"),
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let rows = parse_csv(&text);
+            let (columns, filter, limit, offset, summary) = table_args(args);
+            csv_table_output(rows, &columns, &filter, limit, offset, summary)
+        }
+        "read_sheet" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let gid = args.get("gid").and_then(|v| v.as_i64()).unwrap_or(0);
+            let export = match sheet_export_url(url, gid) {
+                Ok(u) => u,
+                Err(e) => return format!("ERROR: {e}"),
+            };
+            let (status, bytes) = match http_request("GET", &export, &[("Accept", "text/csv")], None, 30_000) {
+                Ok(r) => r,
+                Err(e) => return format!("ERROR: Gagal mengunduh sheet: {e}"),
+            };
+            if status == 401 || status == 403 || status == 404 {
+                return "ERROR: Sheet tidak bisa diakses (HTTP 403/404). Ubah sharing sheet ke 'Siapa saja yang memiliki link' (Viewer) atau File > Publikasikan ke web, lalu coba lagi.".to_string();
+            }
+            if status >= 400 {
+                return format!("ERROR: Google Sheets menjawab HTTP {status}.");
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if text.trim_start().starts_with('<') {
+                return "ERROR: Google mengembalikan halaman login, bukan data sheet. Ubah sharing sheet ke 'Siapa saja yang memiliki link' (Viewer) atau publikasikan ke web.".to_string();
+            }
+            let rows = parse_csv(&text);
+            let (columns, filter, limit, offset, summary) = table_args(args);
+            csv_table_output(rows, &columns, &filter, limit, offset, summary)
         }
         "write_file" => {
             let fname = args.get("filename").and_then(|v| v.as_str()).unwrap_or("");
@@ -1552,8 +2685,14 @@ fn run_ai_task(
         Some(format!("Bearer {api_key}"))
     };
 
+    let mut sys_content = build_system_prompt(app, services);
+    let mem_block = memory_context_block(app, user_text);
+    if !mem_block.is_empty() {
+        sys_content.push_str("\n\nMemori tersimpan (fakta pendek, maks 5):\n");
+        sys_content.push_str(&mem_block);
+    }
     let mut messages = vec![
-        serde_json::json!({ "role": "system", "content": build_system_prompt(app, services) }),
+        serde_json::json!({ "role": "system", "content": sys_content }),
     ];
     // Sertakan hingga 6 pesan percakapan sebelumnya agar AI ingat konteks
     let skip_last = recent_history.len().saturating_sub(7);
@@ -2342,4 +3481,689 @@ pub fn agent_save_secrets(
         Some(sec.api_key)
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- CSV / tabel ----------
+
+    fn sample_table_rows() -> Vec<Vec<String>> {
+        vec![
+            vec!["Nama".into(), "Kota".into(), "Total".into()],
+            vec!["Toko A".into(), "Jakarta".into(), "12000".into()],
+            vec!["Toko B".into(), "Bandung".into(), "1.500,50".into()],
+            vec!["Toko C".into(), "Jakarta".into(), "8000".into()],
+            vec!["Toko D".into(), "Surabaya".into(), "2500".into()],
+            vec!["Toko E".into(), "Medan".into(), "0".into()],
+        ]
+    }
+
+    #[test]
+    fn csv_parses_simple_rows() {
+        let rows = parse_csv("nama,total\nToko A,12000\nToko B,2500\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], vec!["nama", "total"]);
+        assert_eq!(rows[1], vec!["Toko A", "12000"]);
+        assert_eq!(rows[2], vec!["Toko B", "2500"]);
+        assert!(parse_csv("").is_empty());
+    }
+
+    #[test]
+    fn csv_quoted_fields_and_escaped_quotes() {
+        let rows = parse_csv("nama,catatan\n\"Toko, Jaya\",\"dia bilang \"\"halo\"\"\"\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][0], "Toko, Jaya");
+        assert_eq!(rows[1][1], "dia bilang \"halo\"");
+    }
+
+    #[test]
+    fn csv_multiline_quoted_field() {
+        let rows = parse_csv("a,b\n\"x\ny\",2\n3,4\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1], vec!["x\ny", "2"]);
+        assert_eq!(rows[2], vec!["3", "4"]);
+    }
+
+    #[test]
+    fn csv_bom_and_crlf() {
+        let rows = parse_csv("\u{feff}nama,total\r\nToko A,12000\r\nToko B,2500\r\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], vec!["nama", "total"]);
+        assert_eq!(rows[1][0], "Toko A");
+        assert_eq!(rows[2][1], "2500");
+    }
+
+    #[test]
+    fn csv_tab_delimiter_and_empty_lines_skipped() {
+        let rows = parse_csv("nama\ttotal\n\nToko A\t12000\n\nToko B\t2500\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], vec!["nama", "total"]);
+        assert_eq!(rows[1], vec!["Toko A", "12000"]);
+        assert_eq!(rows[2], vec!["Toko B", "2500"]);
+    }
+
+    #[test]
+    fn detect_csv_delim_comma_tab_fallback() {
+        assert_eq!(detect_csv_delim("a,b,c"), ',');
+        assert_eq!(detect_csv_delim("a\tb\tc"), '\t');
+        // Campuran koma + tab: fallback ke koma.
+        assert_eq!(detect_csv_delim("a\tb,c"), ',');
+        assert_eq!(detect_csv_delim(""), ',');
+        // Excel Indonesia: semicolon delimiter, decimal comma inside.
+        assert_eq!(detect_csv_delim("nama;total;catatan"), ';');
+        assert_eq!(detect_csv_delim("nama;total"), ';');
+        assert_eq!(parse_csv("nama;total\nToko A;1.500,50\n")[1][1], "1.500,50");
+    }
+
+    #[test]
+    fn host_matches_domain_exact_or_dot_only() {
+        assert!(host_matches_domain("whatsapp.com", "whatsapp.com"));
+        assert!(host_matches_domain("web.whatsapp.com", "whatsapp.com"));
+        assert!(!host_matches_domain("evilwhatsapp.com", "whatsapp.com"));
+        assert!(!host_matches_domain("whatsapp.com.evil.example", "whatsapp.com"));
+        assert!(!host_matches_domain("", "whatsapp.com"));
+        assert!(!host_matches_domain("whatsapp.com", ""));
+    }
+
+    #[test]
+    fn parse_decimal_plain_and_indonesian() {
+        assert!((parse_decimal("42").unwrap() - 42.0).abs() < 1e-9);
+        assert!((parse_decimal(" 12.5 ").unwrap() - 12.5).abs() < 1e-9);
+        assert!((parse_decimal("1 000").unwrap() - 1000.0).abs() < 1e-9);
+        // Format Indonesia: 1.234.567,89 -> 1234567.89 ; 12,5 -> 12.5
+        assert!((parse_decimal("1.234.567,89").unwrap() - 1234567.89).abs() < 1e-6);
+        assert!((parse_decimal("12,5").unwrap() - 12.5).abs() < 1e-9);
+        assert!((parse_decimal("1.500,50").unwrap() - 1500.5).abs() < 1e-9);
+        assert!(parse_decimal("").is_none());
+        assert!(parse_decimal("   ").is_none());
+        assert!(parse_decimal("abc").is_none());
+        assert!(parse_decimal("Rp 1.000").is_none());
+    }
+
+    #[test]
+    fn clip_cell_truncates_to_100_chars() {
+        assert_eq!(clip_cell("pendek"), "pendek");
+        let exactly_100 = "x".repeat(100);
+        assert_eq!(clip_cell(&exactly_100), exactly_100);
+        let long = "x".repeat(150);
+        assert_eq!(clip_cell(&long).chars().count(), 100);
+        // Dihitung per karakter, bukan per byte.
+        let unicode = "\u{e9}".repeat(150);
+        assert_eq!(clip_cell(&unicode).chars().count(), 100);
+    }
+
+    #[test]
+    fn table_args_columns_filter_limit_offset_summary() {
+        let args = serde_json::json!({
+            "columns": "Nama, Total",
+            "filter": " lunas ",
+            "limit": 10,
+            "offset": 5,
+            "summary": true
+        });
+        let (cols, filter, limit, offset, summary) = table_args(&args);
+        assert_eq!(cols, vec!["Nama", "Total"]);
+        assert_eq!(filter, "lunas");
+        assert_eq!(limit, 10);
+        assert_eq!(offset, 5);
+        assert!(summary);
+
+        // Default saat argumen tidak ada.
+        let (cols, filter, limit, offset, summary) = table_args(&serde_json::json!({}));
+        assert!(cols.is_empty());
+        assert_eq!(filter, "");
+        assert_eq!(limit, MAX_CSV_ROWS);
+        assert_eq!(offset, 0);
+        assert!(!summary);
+
+        // Limit di-clamp ke 1..=50.
+        let (_, _, limit, _, _) = table_args(&serde_json::json!({ "limit": 0 }));
+        assert_eq!(limit, 1);
+        let (_, _, limit, _, _) = table_args(&serde_json::json!({ "limit": 999 }));
+        assert_eq!(limit, MAX_CSV_ROWS);
+
+        // Kolom kosong diabaikan.
+        let (cols, _, _, _, _) = table_args(&serde_json::json!({ "columns": "a,, b , " }));
+        assert_eq!(cols, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn csv_table_output_pagination() {
+        let out: serde_json::Value =
+            serde_json::from_str(&csv_table_output(sample_table_rows(), &[], "", 2, 0, false))
+                .unwrap();
+        assert_eq!(out["mode"], "rows");
+        assert_eq!(out["total_rows"], 5);
+        assert_eq!(out["returned"], 2);
+        assert_eq!(out["offset"], 0);
+        assert!(out["has_more"].as_bool().unwrap());
+        assert_eq!(out["rows"][0][0], "Toko A");
+
+        let out: serde_json::Value =
+            serde_json::from_str(&csv_table_output(sample_table_rows(), &[], "", 2, 4, false))
+                .unwrap();
+        assert_eq!(out["returned"], 1);
+        assert!(!out["has_more"].as_bool().unwrap());
+        assert_eq!(out["rows"][0][0], "Toko E");
+
+        // Offset di luar data: 0 baris, tidak ada lagi.
+        let out: serde_json::Value =
+            serde_json::from_str(&csv_table_output(sample_table_rows(), &[], "", 2, 5, false))
+                .unwrap();
+        assert_eq!(out["returned"], 0);
+        assert!(!out["has_more"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn csv_table_output_column_selection() {
+        // Nama kolom case-insensitive, hasil pakai header asli.
+        let out: serde_json::Value = serde_json::from_str(&csv_table_output(
+            sample_table_rows(),
+            &["total".to_string()],
+            "",
+            50,
+            0,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(out["columns"], serde_json::json!(["Total"]));
+        assert_eq!(out["rows"][0], serde_json::json!(["12000"]));
+        assert_eq!(out["rows"][1], serde_json::json!(["1.500,50"]));
+
+        // Kolom tidak dikenal -> error JSON.
+        let err = csv_table_output(
+            sample_table_rows(),
+            &["tidak_ada".to_string()],
+            "",
+            50,
+            0,
+            false,
+        );
+        assert!(err.contains("tidak ditemukan"));
+    }
+
+    #[test]
+    fn csv_table_output_filter() {
+        let out: serde_json::Value = serde_json::from_str(&csv_table_output(
+            sample_table_rows(),
+            &[],
+            "jakarta",
+            50,
+            0,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(out["total_rows"], 2);
+        assert_eq!(out["rows"][0][0], "Toko A");
+        assert_eq!(out["rows"][1][0], "Toko C");
+
+        // Filter yang tidak cocok -> 0 baris.
+        let out: serde_json::Value = serde_json::from_str(&csv_table_output(
+            sample_table_rows(),
+            &[],
+            "xyz-tidak-ada",
+            50,
+            0,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(out["total_rows"], 0);
+        assert_eq!(out["returned"], 0);
+    }
+
+    #[test]
+    fn csv_table_output_summary_numeric() {
+        let out: serde_json::Value = serde_json::from_str(&csv_table_output(
+            sample_table_rows(),
+            &[],
+            "",
+            50,
+            0,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(out["mode"], "summary");
+        assert_eq!(out["total_rows"], 5);
+        // Total: 12000 + 1500.5 + 8000 + 2500 + 0 = 24000.5
+        let num = &out["numeric"]["Total"];
+        assert_eq!(num["count"], 5);
+        assert!((num["sum"].as_f64().unwrap() - 24000.5).abs() < 1e-6);
+        assert!((num["min"].as_f64().unwrap() - 0.0).abs() < 1e-9);
+        assert!((num["max"].as_f64().unwrap() - 12000.0).abs() < 1e-9);
+        assert!((num["avg"].as_f64().unwrap() - 4800.1).abs() < 1e-6);
+        // Kolom non-numerik tidak masuk ringkasan.
+        assert!(out["numeric"].get("Kota").is_none());
+        assert!(out["numeric"].get("Nama").is_none());
+        // Contoh baris maksimal 3.
+        assert_eq!(out["sample_rows"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn csv_table_output_errors_and_short_rows() {
+        let err = csv_table_output(vec![], &[], "", 50, 0, false);
+        assert!(err.contains("File kosong"));
+
+        // Baris lebih pendek dari header: sel kosong diisi "".
+        let rows = vec![
+            vec!["Nama".into(), "Kota".into(), "Total".into()],
+            vec!["Hanya Nama".into()],
+        ];
+        let out: serde_json::Value =
+            serde_json::from_str(&csv_table_output(rows, &[], "", 50, 0, false)).unwrap();
+        assert_eq!(out["total_rows"], 1);
+        assert_eq!(
+            out["rows"][0],
+            serde_json::json!(["Hanya Nama", "", ""])
+        );
+    }
+
+    #[test]
+    fn csv_table_output_truncates_huge_output() {
+        let headers: Vec<String> = (0..200).map(|i| format!("c{i}")).collect();
+        let mut rows = vec![headers];
+        rows.push(vec!["x".repeat(100); 200]);
+        let out = csv_table_output(rows, &[], "", 50, 0, false);
+        assert_eq!(out.len(), MAX_TABLE_CHARS);
+    }
+
+    #[test]
+    fn sheet_export_url_full_url_and_id() {
+        let url = sheet_export_url(
+            "https://docs.google.com/spreadsheets/d/1AbC2dEf/edit#gid=0",
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://docs.google.com/spreadsheets/d/1AbC2dEf/export?format=csv&gid=0"
+        );
+        // ID saja + gid tab lain.
+        let url = sheet_export_url("1AbC2dEf", 5).unwrap();
+        assert_eq!(
+            url,
+            "https://docs.google.com/spreadsheets/d/1AbC2dEf/export?format=csv&gid=5"
+        );
+        // ID dengan query string tetap terbaca.
+        let url = sheet_export_url("1AbC2dEf?foo=1", 2).unwrap();
+        assert!(url.contains("/d/1AbC2dEf/export"));
+        assert!(url.ends_with("gid=2"));
+    }
+
+    #[test]
+    fn sheet_export_url_invalid_inputs() {
+        // URL http tanpa pola /d/<ID>/.
+        assert!(sheet_export_url("https://example.com/sheet", 0).is_err());
+        // Karakter tidak valid di ID.
+        assert!(sheet_export_url("id dengan spasi", 0).is_err());
+        assert!(sheet_export_url("a/b", 0).is_err());
+        assert!(sheet_export_url("", 0).is_err());
+        // ID lebih dari 100 karakter.
+        assert!(sheet_export_url(&"a".repeat(101), 0).is_err());
+    }
+
+    // ---------- Memory / secret ----------
+
+    #[test]
+    fn looks_like_secret_rejects_secrets() {
+        for s in [
+            "api_key saya adalah xyz",
+            "apikey=123",
+            "pakai api-key ini",
+            "my api key: abc",
+            "token: abc123",
+            "password rahasia",
+            "passwd=123",
+            "sk-1234567890abcdef",
+            "Bearer xyz",
+            "ini private key saya",
+            "tg_token jangan disimpan",
+            "SECRET-nya di sini",
+        ] {
+            assert!(looks_like_secret(s), "seharusnya ditolak: {s}");
+        }
+    }
+
+    #[test]
+    fn looks_like_secret_accepts_plain_text() {
+        for s in [
+            "ingatkan saya beli susu besok",
+            "toko buka jam sembilan",
+            "jadwal dokter gigi hari senin",
+            "saya suka nasi goreng",
+        ] {
+            assert!(!looks_like_secret(s), "seharusnya diterima: {s}");
+        }
+    }
+
+    #[test]
+    fn memory_words_tokenizes() {
+        assert_eq!(
+            memory_words("Saya Suka Nasi Goreng!"),
+            vec!["saya", "suka", "nasi", "goreng"]
+        );
+        // Kata di bawah 3 huruf dibuang.
+        assert!(memory_words("a di ke").is_empty());
+        assert_eq!(
+            memory_words("Halo, Dunia-123!"),
+            vec!["halo", "dunia", "123"]
+        );
+    }
+
+    #[test]
+    fn hex_encode_basic() {
+        assert_eq!(hex_encode(&[0x00, 0xff, 0xab, 0x10]), "00ffab10");
+        assert_eq!(hex_encode(&[]), "");
+    }
+
+    #[test]
+    fn cosine_identical_orthogonal_zero() {
+        let a = vec![1.0f32, 2.0, 3.0];
+        assert!((cosine(&a, &a) - 1.0).abs() < 1e-6);
+        assert!((cosine(&[1.0, 0.0], &[0.0, 1.0])).abs() < 1e-9);
+        // Berlawanan arah -> -1.
+        assert!((cosine(&[1.0, 0.0], &[-1.0, 0.0]) + 1.0).abs() < 1e-6);
+        // Vektor nol tidak boleh NaN/panic.
+        let z = cosine(&[0.0, 0.0], &[1.0, 2.0]);
+        assert_eq!(z, 0.0);
+        assert!(!z.is_nan());
+        // Panjang berbeda / kosong -> 0.
+        assert_eq!(cosine(&[1.0, 2.0], &[1.0]), 0.0);
+        assert_eq!(cosine(&[], &[]), 0.0);
+    }
+
+    #[test]
+    fn vec_blob_roundtrip() {
+        let v: Vec<f32> = (0..EMBED_DIM).map(|i| i as f32 * 0.5).collect();
+        let blob = vec_to_blob(&v);
+        assert_eq!(blob.len(), EMBED_DIM * 4);
+        let back = blob_to_vec(&blob).expect("roundtrip blob");
+        assert_eq!(back.len(), EMBED_DIM);
+        assert_eq!(back, v);
+    }
+
+    #[test]
+    fn blob_to_vec_rejects_corrupt_lengths() {
+        assert!(blob_to_vec(&[]).is_none());
+        assert!(blob_to_vec(&vec![0u8; 10]).is_none());
+        assert!(blob_to_vec(&vec![0u8; EMBED_DIM * 4 - 1]).is_none());
+        assert!(blob_to_vec(&vec![0u8; EMBED_DIM * 4 + 4]).is_none());
+        // Blob kosong dari vektor kosong juga ditolak.
+        assert!(blob_to_vec(&vec_to_blob(&[])).is_none());
+    }
+
+    #[test]
+    fn agent_memory_serde_roundtrip() {
+        let m = AgentMemory {
+            id: "m1".to_string(),
+            text: "toko buka jam sembilan".to_string(),
+            tags: vec!["toko".to_string(), "jam".to_string()],
+            importance: 2,
+            created: 1,
+            updated: 2,
+            used: 3,
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        let back: AgentMemory = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.id, "m1");
+        assert_eq!(back.text, "toko buka jam sembilan");
+        assert_eq!(back.tags, vec!["toko", "jam"]);
+        assert_eq!(back.importance, 2);
+        assert_eq!(back.used, 3);
+    }
+
+    // ---------- Lapisan SQLite (in-memory, tanpa AppHandle) ----------
+
+    /// DB test: skema disalin dari `open_memory_db` (tabel + FTS5 +
+    /// trigger). `fts_ok` mengikuti hasil pembuatan FTS, sama seperti
+    /// kode produksi.
+    fn open_test_memory_db() -> MemoryDb {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                importance INTEGER NOT NULL DEFAULT 2,
+                created INTEGER NOT NULL,
+                updated INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0,
+                embedding BLOB
+            );",
+        )
+        .unwrap();
+        let fts_ok = conn
+            .execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, tags, content='memories', content_rowid='rowid');
+                 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                   INSERT INTO memories_fts(rowid, text, tags) VALUES (new.rowid, new.text, new.tags);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                   INSERT INTO memories_fts(memories_fts, rowid, text, tags) VALUES ('delete', old.rowid, old.text, old.tags);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                   INSERT INTO memories_fts(memories_fts, rowid, text, tags) VALUES ('delete', old.rowid, old.text, old.tags);
+                   INSERT INTO memories_fts(rowid, text, tags) VALUES (new.rowid, new.text, new.tags);
+                 END;",
+            )
+            .is_ok();
+        MemoryDb { conn, fts_ok }
+    }
+
+    fn insert_test_memory(
+        db: &MemoryDb,
+        id: &str,
+        text: &str,
+        tags_json: &str,
+        embedding: Option<Vec<u8>>,
+    ) -> i64 {
+        db.conn
+            .execute(
+                "INSERT INTO memories (id, text, tags, importance, created, updated, used, embedding)
+                 VALUES (?1, ?2, ?3, 2, 1000, 1000, 0, ?4)",
+                rusqlite::params![id, text, tags_json, embedding],
+            )
+            .unwrap();
+        db.conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn memory_db_insert_and_read_all() {
+        let db = open_test_memory_db();
+        let emb: Vec<f32> = (0..EMBED_DIM).map(|i| i as f32 * 0.25).collect();
+        insert_test_memory(
+            &db,
+            "m1",
+            "toko buka jam sembilan",
+            "[\"toko\",\"jam\"]",
+            Some(vec_to_blob(&emb)),
+        );
+        insert_test_memory(&db, "m2", "jadwal dokter gigi", "[\"dokter\"]", None);
+
+        let mut rows = db_all_memories(&db);
+        rows.sort_by(|a, b| a.1.id.cmp(&b.1.id));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1.text, "toko buka jam sembilan");
+        assert_eq!(rows[0].1.tags, vec!["toko", "jam"]);
+        assert_eq!(rows[0].2, Some(emb));
+        assert_eq!(rows[1].1.text, "jadwal dokter gigi");
+        assert!(rows[1].2.is_none());
+    }
+
+    #[test]
+    fn memory_db_fts_search_and_delete() {
+        let db = open_test_memory_db();
+        let row1 = insert_test_memory(
+            &db,
+            "m1",
+            "toko shopee buka jam sembilan",
+            "[\"toko\",\"shopee\"]",
+            None,
+        );
+        let row2 = insert_test_memory(
+            &db,
+            "m2",
+            "jadwal dokter gigi hari senin",
+            "[\"dokter\"]",
+            None,
+        );
+        if !db.fts_ok {
+            // FTS5 tidak tersedia di build SQLite ini: recall memakai
+            // fallback substring, jadi pencocokan FTS harus kosong.
+            assert!(fts_match_rowids(&db, "shopee").is_empty());
+            return;
+        }
+        assert_eq!(
+            fts_match_rowids(&db, "shopee"),
+            HashSet::from([row1])
+        );
+        assert_eq!(
+            fts_match_rowids(&db, "dokter"),
+            HashSet::from([row2])
+        );
+        // Tidak ada kata kunci / tidak cocok -> kosong.
+        assert!(fts_match_rowids(&db, "").is_empty());
+        assert!(fts_match_rowids(&db, "a di").is_empty());
+        assert!(fts_match_rowids(&db, "xyz-tidak-ada").is_empty());
+
+        // Hapus baris -> trigger FTS ikut menghapusnya.
+        db.conn
+            .execute(
+                "DELETE FROM memories WHERE id = ?1",
+                rusqlite::params!["m1"],
+            )
+            .unwrap();
+        assert!(fts_match_rowids(&db, "shopee").is_empty());
+        assert_eq!(
+            fts_match_rowids(&db, "dokter"),
+            HashSet::from([row2])
+        );
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // ---------- Util lain ----------
+
+    #[test]
+    fn normalize_api_base_trims_slashes() {
+        assert_eq!(
+            normalize_api_base(" https://api.example.com/ "),
+            "https://api.example.com"
+        );
+        assert_eq!(normalize_api_base("https://x///"), "https://x");
+        assert_eq!(normalize_api_base(""), "");
+    }
+
+    #[test]
+    fn classify_platform_detects_services() {
+        assert_eq!(
+            classify_platform("https://shopee.co.id/product/1"),
+            "Shopee"
+        );
+        assert_eq!(
+            classify_platform("HTTPS://WWW.TOKOPEDIA.COM/x"),
+            "Tokopedia"
+        );
+        assert_eq!(
+            classify_platform("https://web.whatsapp.com/"),
+            "WhatsApp"
+        );
+        assert_eq!(classify_platform("https://telegram.org/dl"), "Telegram");
+        assert_eq!(classify_platform("https://example.com"), "Web");
+    }
+
+    #[test]
+    fn parse_http_url_variants() {
+        let p = parse_http_url("https://example.com/path?q=1").unwrap();
+        assert!(p.https);
+        assert_eq!(p.host, "example.com");
+        assert_eq!(p.port, 443);
+        assert_eq!(p.path_and_query, "/path?q=1");
+
+        let p = parse_http_url("http://localhost:8080/").unwrap();
+        assert!(!p.https);
+        assert_eq!(p.host, "localhost");
+        assert_eq!(p.port, 8080);
+        assert_eq!(p.path_and_query, "/");
+
+        // Tanpa path -> "/" ; port default http 80.
+        let p = parse_http_url("http://example.com").unwrap();
+        assert_eq!(p.port, 80);
+        assert_eq!(p.path_and_query, "/");
+    }
+
+    #[test]
+    fn parse_http_url_rejects_invalid() {
+        assert!(parse_http_url("ftp://x.com/").is_err());
+        assert!(parse_http_url("javascript:alert(1)").is_err());
+        assert!(parse_http_url("").is_err());
+        assert!(parse_http_url("https://").is_err());
+        assert!(parse_http_url("http://example.com:abc/").is_err());
+        assert!(parse_http_url("https://example.com:99999/").is_err());
+    }
+
+    #[test]
+    fn url_host_strips_www() {
+        assert_eq!(
+            url_host("https://www.WhatsApp.com/x"),
+            Some("whatsapp.com".to_string())
+        );
+        assert_eq!(
+            url_host("http://sub.example.com/"),
+            Some("sub.example.com".to_string())
+        );
+        assert_eq!(url_host("ftp://x.com"), None);
+        assert_eq!(url_host("bukan url"), None);
+    }
+
+    #[test]
+    fn valid_skill_name_rules() {
+        assert!(valid_skill_name("my-skill v1.2"));
+        assert!(valid_skill_name("skill_1"));
+        assert!(!valid_skill_name(""));
+        assert!(!valid_skill_name("a/b"));
+        assert!(!valid_skill_name("a\\b"));
+        assert!(!valid_skill_name("a..b"));
+        assert!(!valid_skill_name("café"));
+        assert!(valid_skill_name(&"x".repeat(80)));
+        assert!(!valid_skill_name(&"x".repeat(81)));
+    }
+
+    #[test]
+    fn extract_order_keys_variants() {
+        assert!(extract_order_keys("bukan json").is_empty());
+        assert!(extract_order_keys("{}").is_empty());
+        assert!(extract_order_keys("{\"orders\":[]}").is_empty());
+
+        let keys = extract_order_keys(
+            "{\"orders\":[{\"orderId\":\"INV-1\",\"buyer\":\"Budi\",\"total\":\"Rp 50000\",\"text\":\"x\"}]}",
+        );
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, "INV-1");
+        assert_eq!(keys[0].1, "INV-1 Budi Rp 50000");
+
+        // Tanpa orderId: kunci + ringkasan dari teks.
+        let keys = extract_order_keys(
+            "{\"orders\":[{\"text\":\"pesanan kopi susu\"}]}",
+        );
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, "pesanan kopi susu");
+        assert_eq!(keys[0].1, "pesanan kopi susu");
+
+        // Tanpa orderId dan tanpa teks: dilewati.
+        let keys = extract_order_keys("{\"orders\":[{\"buyer\":\"Budi\"}]}");
+        assert!(keys.is_empty());
+
+        // Teks panjang: kunci dipotong 80 karakter, ringkasan 100.
+        let long = "a".repeat(150);
+        let keys =
+            extract_order_keys(&format!("{{\"orders\":[{{\"text\":\"{long}\"}}]}}"));
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0.chars().count(), 80);
+        assert_eq!(keys[0].1.chars().count(), 100);
+    }
 }

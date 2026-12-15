@@ -54,24 +54,113 @@ const store = {
     try { return JSON.parse(localStorage.getItem("sodium.services")) || structuredClone(DEFAULT_SERVICES); }
     catch { return structuredClone(DEFAULT_SERVICES); }
   },
-  save(list) { localStorage.setItem("sodium.services", JSON.stringify(list)); scheduleConfigSave(); if (typeof pushAgentConfig === "function") pushAgentConfig(); },
+  save(list) { storageSet("sodium.services", JSON.stringify(list)); scheduleConfigSave(); if (typeof pushAgentConfig === "function") pushAgentConfig(); },
   pinned() {
     try { return new Set(JSON.parse(localStorage.getItem("sodium.pinned") || "[]")); }
     catch { return new Set(); }
   },
-  savePinned(set) { localStorage.setItem("sodium.pinned", JSON.stringify([...set])); scheduleConfigSave(); },
+  savePinned(set) { storageSet("sodium.pinned", JSON.stringify([...set])); scheduleConfigSave(); },
   disabled() {
     try { return new Set(JSON.parse(localStorage.getItem("sodium.disabled") || "[]")); }
     catch { return new Set(); }
   },
-  saveDisabled(set) { localStorage.setItem("sodium.disabled", JSON.stringify([...set])); scheduleConfigSave(); },
+  saveDisabled(set) { storageSet("sodium.disabled", JSON.stringify([...set])); scheduleConfigSave(); },
 };
+
+// Storage writes that must not fail silently (S4, v0.17.2):
+// localStorage.setItem throws QuotaExceededError when the
+// profile storage is full, and every caller below used to
+// let it propagate (or swallow it). One helper for all of
+// them: false on failure, plus a throttled toast so a full
+// disk says so instead of losing changes quietly.
+let storageFullWarnedAt = 0;
+function storageSet(key, value) {
+  try { localStorage.setItem(key, value); return true; }
+  catch {
+    const now = Date.now();
+    if (now - storageFullWarnedAt > 10000) {
+      storageFullWarnedAt = now;
+      showToast("Penyimpanan penuh — perubahan tidak tersimpan.");
+    }
+    return false;
+  }
+}
+
+// Service ids (v0.16.6). An id names the webview (service-<id>),
+// the profile folder (profiles/<id>) and every per-service policy
+// key, so two services sharing one id corrupt each other: rename
+// and delete hit the wrong twin, and both fight over one profile.
+// Ids used to be derived from the display name or a timestamp,
+// which could collide (rename "WhatsApp 2" away, add WhatsApp
+// again, and the new service reused "whatsapp-2"). New ids are
+// minted here instead: a readable stem plus a random suffix,
+// checked against every id already in use.
+const ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
+function randSuffix6() {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const b of bytes) out += ID_ALPHABET[b % 36];
+  return out;
+}
+// A safe id stem from arbitrary text: lowercase [a-z0-9-], no
+// leading/trailing dash, at most 48 chars, never empty.
+function slugPrefix(raw) {
+  let s = String(raw == null ? "" : raw).toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  if (s.length > 48) s = s.slice(0, 48).replace(/-+$/g, "");
+  return s || "layanan";
+}
+// stem already carries its trailing separator ("whatsapp-",
+// "whatsapp-d"); taken is the Set of ids that must not be reused.
+// The result always satisfies Rust's valid_id ([a-z0-9-], <= 64).
+function mintServiceId(stem, taken) {
+  let candidate = stem + randSuffix6();
+  for (let i = 0; i < 100 && (taken.has(candidate) || candidate.length > 64); i++) {
+    candidate = stem + randSuffix6();
+  }
+  return candidate;
+}
+// Heal a list that already contains duplicate ids (an old config,
+// an imported file): the FIRST occurrence keeps its id — and with
+// it the profile folder and every keyed setting — while each later
+// twin is minted a fresh id and therefore starts with an empty
+// profile folder. Mutates the list; returns how many were healed.
+// Silent by design: a duplicate was already broken, and no healthy
+// data is lost.
+function healDuplicateIds(list) {
+  const taken = new Set(list.map(s => s.id));
+  const seen = new Set();
+  let healed = 0;
+  for (const s of list) {
+    if (!seen.has(s.id)) { seen.add(s.id); continue; }
+    const nid = mintServiceId(slugPrefix(s.id) + "-", taken);
+    s.id = nid;
+    taken.add(nid);
+    seen.add(nid);
+    healed++;
+  }
+  return healed;
+}
 
 // Durable mirror of the local settings in config.json on the Rust
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.updateSource", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto", "sodium.agent.enabled", "sodium.agent.tgChatId", "sodium.agent.apiBase", "sodium.agent.model", "sodium.agent.allowedServices", "sodium.agent.pollEnabled"];
+// M1 (5 Des 2026, audit 3 Des 2026): "sodium.ytAdblockScript" is
+// deliberately NOT a CFG_KEYS entry. The script is code injected
+// into YouTube webviews, so it must never ride config import,
+// export, or the config.json mirror — a crafted config file could
+// otherwise overwrite it silently. The script lives only in
+// localStorage and is updated solely from the repo by
+// checkYtAdblock(); the on/off switch (sodium.ytAdblock) and its
+// version metadata (sodium.ytAdblockInfo, no script content) stay
+// in CFG_KEYS as ordinary settings.
+// Agent keys here are non-secret only: enabled/chat id/api base/model/
+// allowed services/poll. API key + Telegram token live encrypted in
+// config.json under sodium.agentSecrets (Rust/DPAPI) and never ride
+// CFG_KEYS, config export, or import.
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.updateSource", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.inboxPinned", "sodium.mute", "sodium.lockAuto", "sodium.lockTrigger", "sodium.theme", "sodium.agent.enabled", "sodium.agent.tgChatId", "sodium.agent.apiBase", "sodium.agent.model", "sodium.agent.allowedServices", "sodium.agent.pollEnabled"];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -80,17 +169,25 @@ function scheduleConfigSave() {
   clearTimeout(cfgTimer);
   cfgTimer = setTimeout(() => {
     cfgRev += 1;
-    localStorage.setItem("sodium.cfgRev", String(cfgRev));
+    storageSet("sodium.cfgRev", String(cfgRev));
     const data = {};
     for (const k of CFG_KEYS) {
       const v = localStorage.getItem(k);
       if (v !== null) data[k] = v;
     }
-    invoke("save_config", { data: JSON.stringify({ rev: cfgRev, data }) }).catch(() => {});
+    invoke("save_config", { data: JSON.stringify({ rev: cfgRev, data }) }).catch(() => {
+      // S4: a failed config.json mirror used to vanish silently.
+      const now = Date.now();
+      if (now - storageFullWarnedAt > 10000) {
+        storageFullWarnedAt = now;
+        showToast("Gagal menyimpan config.json — perubahan mungkin hilang.");
+      }
+    });
   }, 250);
 }
 
 let services = store.load();
+if (healDuplicateIds(services) > 0) store.save(services);
 // Unread counts per service id, reported by Rust from page titles
 // ("(3) WhatsApp"). Only alive webviews report; Rust sends 0 when a
 // webview is closed or evicted, so a badge never shows a stale count.
@@ -98,6 +195,48 @@ const unread = new Map();
 let pinned = store.pinned();
 let disabled = store.disabled();
 let activeId = null;
+// Navigation state per service id (v0.18.3): { back, fwd, url }
+// as last reported by Rust's HistoryChanged/SourceChanged
+// watchers (event "nav-state"). The topbar buttons paint only
+// from the active service's entry, so a late event from a
+// background service can never repaint another service's
+// buttons. Entries die with their webview (service-evicted).
+const navState = new Map();
+// Services whose webview process failed and whose one automatic
+// recovery is spent (v0.18.3): id -> "crashed" | "unresponsive".
+// Rust parks the native webview; the UI shows the rail marker
+// and, for the active service or split companion, the recovery
+// panel. Cleared by "service-recovered" or a manual reload.
+const crashedServices = new Map();
+// Loading-bar state per service id (and "link-popup"), as
+// last reported by Rust's WebView2 navigation watchers
+// (event "load-state", v0.19.1). Rust is the source of
+// truth: the UI never starts a bar from a click, so SPA
+// route changes (WhatsApp chat switches) never light it.
+// phase: starting | content | dom | done | failed | idle.
+// startedMs is Rust's clock (same machine, so Date.now()
+// compares directly) and drives the anti-flicker delay,
+// the minimum hold, and the long-wait pulse. Visual
+// bookkeeping (when the bar actually became visible, its
+// timers) lives in loadVisual, keyed the same way.
+const loadState = new Map();
+const loadVisual = new Map();
+const LOAD_SHOW_DELAY_MS = 140;
+const LOAD_MIN_HOLD_MS = 260;
+const LOAD_PULSE_AFTER_MS = 10000;
+const LOAD_STAGE = {
+  starting: [0.18, 0.42],
+  content: [0.58, 0.72],
+  dom: [0.82, 0.90],
+};
+function loadStageTarget(phase) {
+  const st = LOAD_STAGE[phase];
+  return st ? st[0] : 0;
+}
+function loadStageCeiling(phase) {
+  const st = LOAD_STAGE[phase];
+  return st ? st[1] : 0;
+}
 let showNames = localStorage.getItem("sodium.showNames") === "1";
 // Sidebar icon size (40/48/56 px button): a CSS variable the
 // stylesheet reads, so low-resolution screens can shrink the icons.
@@ -109,12 +248,71 @@ function applyIconSize() {
 function svcGlyphPx() { return Math.round(iconSize * 26 / 48); }
 applyIconSize();
 
+// Tema tampilan (v0.18.1): Obsidian Na (bawaan, opak) atau Glass
+// (chrome blur, CSS saja). Nilai liar dari impor/config lama
+// jatuh ke obsidian, jadi tampilan lama tidak pernah rusak.
+let theme = localStorage.getItem("sodium.theme") || "obsidian";
+if (theme !== "glass") theme = "obsidian";
+function applyTheme() {
+  document.documentElement.setAttribute("data-theme", theme);
+}
+applyTheme();
+
 const nav = document.getElementById("services");
+const svcFadeTop = document.getElementById("svcFadeTop");
+const svcFadeBottom = document.getElementById("svcFadeBottom");
 const { invoke } = window.__TAURI__.core;
 const el = (id) => document.getElementById(id);
 
 function hostOf(u) {
   try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return ""; }
+}
+
+// Validate a service URL the user typed (add custom / edit
+// save, T6): a scheme must be present or implied, the URL must
+// parse, the scheme must be http(s), and the host must not be
+// empty. The old code only checked for a non-empty string and
+// blindly prepended "https://" — "htp://contoh.com" became
+// "https://htp://contoh.com" and was stored. Returns { ok, url,
+// key }: url is the stored form (scheme fixed, otherwise as
+// typed), key is the normalised form used for duplicate checks
+// (new URL already lowercases the host).
+function validateServiceUrl(raw) {
+  const v = String(raw || "").trim();
+  if (!v) return { ok: false, error: "URL layanan wajib diisi." };
+  let url = v;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = "https://" + url;
+  let parsed;
+  try { parsed = new URL(url); } catch { return { ok: false, error: "URL tidak valid." }; }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false, error: "URL harus diawali http:// atau https://." };
+  if (!parsed.hostname) return { ok: false, error: "URL tidak punya host." };
+  // R43: a userinfo URL (https://user:pass@host/) is never a
+  // legitimate service address — reject it here so every path
+  // (add, edit, import) refuses it the same way.
+  if (parsed.username || parsed.password) return { ok: false, error: "URL tidak boleh memakai userinfo." };
+  return { ok: true, url, key: parsed.href };
+}
+// Peringatan HTTP (v0.18.2): URL http:// tetap diizinkan (dasbor
+// lokal jalan di HTTP polos), tapi lalu lintasnya tidak terenkripsi —
+// form tambah custom memperingatkan inline dan meminta konfirmasi
+// sekali lagi sebelum simpan. URL tanpa skema dihitung sebagai
+// https://, persis seperti validateServiceUrl.
+function isInsecureUrl(raw) {
+  let v = String(raw || "").trim();
+  if (!v) return false;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = "https://" + v;
+  try { return new URL(v).protocol === "http:"; } catch { return false; }
+}
+// A service already using this URL (normalised key), if any —
+// except the service being edited. A duplicate is a warning,
+// not a hard error: a second account on the same service
+// legitimately shares its URL (see duplicateService).
+function serviceUrlInUse(key, exceptId) {
+  for (const s of services) {
+    if (exceptId && s.id === exceptId) continue;
+    try { if (new URL(s.url).href === key) return s; } catch { /* stored URL predates validation */ }
+  }
+  return null;
 }
 
 // A service's group name (free text set in the Kelola panel);
@@ -269,6 +467,9 @@ function paintMuteChrome(stateFlipped) {
   btn.classList.toggle("on", muteEff.on);
   btn.title = muteEff.on ? "Mode Senyap — " + muteStatusText() : "Mode Senyap";
   el("muteStatus").textContent = muteStatusText();
+  // S9 (v0.17.2): the pill gets its own active variant, so the
+  // state is visible at a glance instead of only in the text.
+  el("muteStatus").classList.toggle("on", muteEff.on);
   if (stateFlipped) {
     // Badges appear/disappear with the state: the inbox
     // badge repaints itself, the sidebar tiles need a render.
@@ -331,11 +532,38 @@ function canonicalGroup(name) {
   const hit = groups.find(g => sameGroupName(g, name));
   return hit || String(name || "").trim();
 }
+// Group names are always stored ALL CAPS (keputusan Agung,
+// 6 Des 2026, dikoreksi 6 Des 14:17): whatever the user types,
+// "muse" becomes "MUSE" and "kerja keras" becomes "KERJA KERAS".
+// Koreksi atas Title Case 6 Des 08:45 (salah tafsir "kapital").
+// One helper for every entry point, so no path can store a
+// differently-cased name.
+function normalizeGroupName(name) {
+  return String(name || "").trim().replace(/\s+/g, " ").toUpperCase();
+}
+// Live uppercasing for a group-name input (v0.17.1): the letter
+// becomes capital as it is typed, caret position preserved.
+function upperGroupInput(input) {
+  const start = input.selectionStart, end = input.selectionEnd;
+  input.value = input.value.toUpperCase();
+  input.setSelectionRange(start, end);
+}
+// The groups in display order: non-empty groups in
+// first-appearance order in the services array (canonical
+// spelling), then empty groups in `groups` order. Drives the
+// move up/down menu states and the neighbours a move uses.
+function orderedGroupNames() {
+  const out = [];
+  const push = (name) => { if (name && !out.some(x => sameGroupName(x, name))) out.push(canonicalGroup(name)); };
+  for (const s of services) push(groupOf(s));
+  for (const g of groups) if (groupIsEmpty(g)) push(g);
+  return out;
+}
 function groupIsEmpty(name) {
   return !services.some(s => sameGroupName(groupOf(s), name));
 }
 function saveGroups() {
-  localStorage.setItem("sodium.groups", JSON.stringify(groups));
+  storageSet("sodium.groups", JSON.stringify(groups));
   scheduleConfigSave();
 }
 function loadGroups() {
@@ -344,18 +572,25 @@ function loadGroups() {
   if (!Array.isArray(stored)) stored = [];
   groups = [];
   for (const g of stored) {
-    const name = String(g || "").trim();
+    const name = normalizeGroupName(g);
     if (name && !groups.some(x => sameGroupName(x, name))) groups.push(name);
   }
   // Migration / union: every group a service uses joins the list,
   // in first-appearance order, so the list always covers the
-  // derived groups too.
+  // derived groups too. Old lowercase names (stored before the
+  // title-case rule) are normalised here and on the services
+  // themselves, so a reload capitalises them everywhere.
   let changed = JSON.stringify(groups) !== JSON.stringify(stored);
+  let servicesChanged = false;
   for (const s of services) {
     const g = groupOf(s);
-    if (g && !groups.some(x => sameGroupName(x, g))) { groups.push(g); changed = true; }
+    if (!g) continue;
+    const norm = normalizeGroupName(g);
+    if (norm !== g) { s.group = norm; servicesChanged = true; }
+    if (!groups.some(x => sameGroupName(x, norm))) { groups.push(norm); changed = true; }
   }
   if (changed) saveGroups();
+  if (servicesChanged) store.save(services);
 }
 loadGroups();
 
@@ -393,6 +628,51 @@ let splitPicking = false;
 // the companion actually changed; render() clears it so
 // renames and icon edits repaint too.
 let barRenderedKey = null;
+// Drawer state machine (v0.19.0). The notification and
+// downloads drawers used to be ordinary exclusive panels;
+// pinning the notification panel breaks that assumption, so
+// the drawer now has its own small state machine, separate
+// from the modal panels (see the panel machinery below):
+//   closed            no drawer
+//   inbox             temporary notification drawer
+//   inboxPinned       pinned notification panel
+//   downloads         temporary downloads drawer
+//   downloadsOverPin  downloads swapped over the pinned panel
+// inboxPinnedPref is the persisted preference
+// (sodium.inboxPinned, in CFG_KEYS so it survives export /
+// import); drawerState is what is on screen right now. The
+// two differ while the pin is suspended: below a 1100px
+// window (an HTML panel cannot float over a native service
+// webview, and pushing the service that narrow helps nobody),
+// under a modal panel, or while the app is locked. Declared
+// here, before the split geometry that reads the strip.
+const INBOX_PIN_MIN_W = 1100;
+let inboxPinnedPref = localStorage.getItem("sodium.inboxPinned") === "1";
+let drawerState = "closed";
+let drawerReturn = null; // "inbox" | "inboxPinned": confirm return
+let drawerHiddenByModal = false;
+let drawerClosing = false; // exit beat running, strip still taken
+let drawerLocked = false; // mirrors appLocked for the strip test
+let drawerBootReady = false;
+// Whether the drawer strip is physically taken right now.
+// This is the GEOMETRY question the split chrome, the crash
+// panel, the load bars and the Rust drawer flag all ask, so
+// a modal suspending the pinned panel does NOT free the
+// strip (v0.19.2): the panes park at their final size with
+// the strip still taken, and closing the modal moves them
+// back without a resize. Whether the HTML panel itself is
+// on screen is drawerVisible() below. The lock screen and
+// the narrow-window pin suspension still free the strip.
+function drawerStripOccupied() {
+  return (drawerState !== "closed" || drawerClosing) &&
+    !drawerLocked &&
+    !(inboxPinnedPref && window.innerWidth < INBOX_PIN_MIN_W);
+}
+function drawerWidthPx() {
+  return drawerStripOccupied()
+    ? Math.min(380, Math.max(0, window.innerWidth - 108))
+    : 0;
+}
 function reloadSplitPrefs() {
   const r = parseFloat(localStorage.getItem("sodium.splitRatio") || "0.5");
   splitRatio = Number.isFinite(r) && r > 0 && r < 1 ? r : 0.5;
@@ -415,9 +695,12 @@ function saveSplitPrefs() {
   scheduleConfigSave();
 }
 // The main pane's width in logical px for the current window,
-// clamped exactly like the Rust layout clamps it.
+// clamped exactly like the Rust layout clamps it. An occupied
+// drawer strip (v0.19.0) comes off the content width first,
+// mirroring split_pane_widths in lib.rs, so both panes shrink
+// beside a pinned panel instead of the companion parking.
 function splitMainW() {
-  const avail = Math.max(0, window.innerWidth - 76 - SPLIT_DIVIDER_W);
+  const avail = Math.max(0, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
   if (avail <= 0) return 0;
   const minMain = Math.min(SPLIT_MIN_PANE, avail / 2);
   return Math.min(Math.max(avail * splitRatio, minMain), avail - minMain);
@@ -437,13 +720,18 @@ function layoutSplitChrome() {
   const div = el("splitDivider");
   const picker = el("splitPicker");
   const bar = el("companionBar");
-  if (!splitOn) { div.hidden = true; picker.hidden = true; bar.hidden = true; return; }
+  if (!splitOn) { div.hidden = true; picker.hidden = true; bar.hidden = true; paintLoadBars(); return; }
   const mainW = splitMainW();
   div.hidden = false;
   div.style.left = (76 + mainW) + "px";
-  const avail = Math.max(1, window.innerWidth - 76 - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
   div.setAttribute("aria-valuenow", String(Math.round(mainW / avail * 100)));
   const rightLeft = 76 + mainW + SPLIT_DIVIDER_W;
+  // The companion strip and picker end where the drawer strip
+  // begins (v0.19.0); their CSS right:0 would otherwise slide
+  // the Ganti/Tutup buttons under a pinned panel.
+  bar.style.right = drawerWidthPx() + "px";
+  picker.style.right = drawerWidthPx() + "px";
   if (companionId && !splitPicking) {
     // Companion on display: its header strip owns the top of
     // the right pane (Rust shrinks the webview by the same
@@ -682,7 +970,18 @@ const groupNamePanel = el("groupNamePanel");
 // hidden by hand (see openGroupMenu), so the panel machinery
 // never tears Kelola down underneath it.
 const groupMenu = el("groupMenu");
-const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, dlPanel, inboxPanel, agentPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel];
+const parkedPanel = el("parkedPanel");
+// Modal panels only (v0.19.0): the two drawers left this list
+// when the notification panel learned to pin — a pinned panel
+// coexists with the services and is suspended under modals
+// instead of being closed by them. The drawer state machine
+// below owns dlPanel / inboxPanel; openPanel / closePanels
+// own everything in this list. The Agent drawer is a modal
+// member here on purpose: opening it suspends a pinned
+// notification panel under the modal (drawerHiddenByModal)
+// and closePanels brings the pin back, so the pin geometry
+// and state machine stay upstream-owned.
+const allPanels = [pickerPanel, ctxPanel, editPanel, confirmPanel, settingsPanel, agentPanel, updatePanel, quickPanel, groupPanel, notifMenu, muteMenu, permPanel, groupNamePanel, parkedPanel];
 let ctxService = null;
 
 let lastFocus = null;
@@ -693,6 +992,13 @@ let lastFocus = null;
 // close takes over mid-beat, so the timeout can never hide a panel
 // that was just (re)opened.
 let panelSeq = 0;
+// True while a modal owns the screen (v0.19.2): the drawer
+// strip flag sent to Rust is frozen for the whole modal, so
+// geometry cannot change under the parked panes. A strip
+// change the modal itself caused (a temporary drawer it
+// closed) is synced on close, while the panes are still
+// parked, before they move back.
+let modalOpen = false;
 async function openPanel(panel) {
   // App lock (v0.15.0): while locked, NO panel may open — not
   // Settings, not the drawers, not the update prompt (it is
@@ -708,33 +1014,40 @@ async function openPanel(panel) {
   hideInboxMenu();
   hideDlMenu();
   hideAgentMenu();
-  hideAgentMenu();
   panelSeq++;
   lastFocus = document.activeElement;
   for (const p of allPanels) { p.hidden = true; p.classList.remove("closing"); }
+  // R32: every panel just hid, so both top-bar menus are closed.
+  el("muteBtn").setAttribute("aria-expanded", "false");
+  el("notifBtn").setAttribute("aria-expanded", "false");
+  el("agentBtn").setAttribute("aria-expanded", panel === agentPanel ? "true" : "false");
   // Only the modal popups (picker / Kelola / right-click menu,
   // class "picker") get the dimmed backdrop.
   el("scrim").hidden = !panel.classList.contains("picker");
-  if (panel === inboxPanel || panel === dlPanel || panel === agentPanel) {
-    // A right-side drawer (v0.11.1 notifications; v0.14.0
-    // downloads) does NOT hide the services: Rust shrinks
-    // the active service by the drawer width (push), or
-    // parks the split companion (overlay). One shared Rust
-    // flag (set_drawer_open) serves both drawers — the
-    // panel machinery never shows two at once.
-    drawerOpen = true;
-    await invoke("set_drawer_open", { open: true }).catch(() => {});
-  } else {
-    // Any other panel taking over ends the drawer's push:
-    // restore the service rect first, so the Rust flag can
-    // never outlive the drawer.
-    if (drawerOpen) {
-      drawerOpen = false;
-      await invoke("set_drawer_open", { open: false }).catch(() => {});
-    }
-    await invoke("set_services_visible", { visible: false });
+  // A modal suspends the drawer (v0.19.0): a temporary drawer
+  // ends here as it always did, but a pinned notification
+  // panel only hides and comes back when the modal closes.
+  // Downloads over the pin collapse back to the pin first, so
+  // what returns is the notifications, not the downloads.
+  // The one exception is a confirm dialog opened FROM the
+  // drawer (clear-all notifications): drawerReturn remembers
+  // the drawer state to hand back on cancel.
+  if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
+  if (drawerState === "inboxPinned" || drawerReturn) {
+    drawerHiddenByModal = true;
+    paintDrawer();
+  } else if (drawerState !== "closed") {
+    drawerState = "closed";
+    paintDrawer();
   }
+  modalOpen = true;
+  await syncDrawerStrip();
+  // Park the panes shown off-screen at their final size
+  // (v0.19.2), never hide: the old hide/show cycle painted
+  // a black first frame and reflowed the page on close.
+  await invoke("set_services_parked", { parked: true });
   panel.hidden = false;
+  paintLoadBars();
   const f = panel.querySelector("input:not([type='file']), button:not([disabled])");
   if (f) f.focus();
 }
@@ -747,7 +1060,13 @@ async function closePanels() {
   hideInboxMenu();
   hideDlMenu();
   hideAgentMenu();
+  // R32: the top-bar menus close through here too (Esc, outside
+  // click, toggle-off).
+  el("muteBtn").setAttribute("aria-expanded", "false");
+  el("notifBtn").setAttribute("aria-expanded", "false");
+  el("agentBtn").setAttribute("aria-expanded", "false");
   const open = allPanels.filter(p => !p.hidden);
+  if (open.includes(settingsPanel)) el("manageFilter").value = "";
   const seq = ++panelSeq;
   if (open.length) {
     for (const p of open) p.classList.add("closing");
@@ -757,19 +1076,214 @@ async function closePanels() {
     for (const p of open) { p.hidden = true; p.classList.remove("closing"); }
   }
   el("scrim").hidden = true;
-  // Restore the service rect a drawer pushed (v0.11.1) —
-  // after the exit beat, so the shrinking service cannot
-  // cover the drawer while it slides out. When no drawer
-  // was open this is skipped entirely.
-  if (drawerOpen) {
-    drawerOpen = false;
-    await invoke("set_drawer_open", { open: false }).catch(() => {});
+  // The modal is gone: a suspended pinned panel (or a drawer
+  // a confirm dialog promised to return to) comes back
+  // (v0.19.0). drawerReturn only ever names a drawer state;
+  // the confirm paths clear it when they take another route.
+  const wasSuspended = drawerHiddenByModal;
+  if (drawerReturn && drawerState === "closed") {
+    drawerState = drawerReturn;
+    drawerReturn = null;
   }
+  drawerHiddenByModal = false;
+  modalOpen = false;
+  paintDrawer();
+  // Sync any strip change the modal caused while the panes
+  // are still parked, so a resize lands off-screen, then
+  // move the panes back (v0.19.2).
+  await syncDrawerStrip();
+  if (wasSuspended) inboxBecameVisible();
   // While the app is locked (v0.15.0) the services stay hidden
   // no matter which close path ran — the lock screen owns the
-  // window until unlockApp restores them.
-  if (!appLocked) await invoke("set_services_visible", { visible: true });
-  if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
+  // window until unlockApp restores them, and locking clears
+  // the modal park in Rust, so there is nothing to restore.
+  if (!appLocked) await invoke("set_services_parked", { parked: false });
+  paintLoadBars();
+  if (lastFocus && document.contains(lastFocus) && !lastFocus.closest("[hidden]")) lastFocus.focus();
+}
+
+// ------------------------------------------------------------------
+// Drawer state machine (v0.19.0): the notification panel can
+// pin open beside the services; downloads stay temporary and
+// swap over the pin. States and suspension rules are declared
+// with the split geometry above. Every transition funnels
+// through paintDrawer + syncDrawerStrip, so the HTML panel,
+// the Rust drawer flag, the split chrome and the crash panel
+// can never disagree about whether the strip is taken.
+let drawerSeq = 0;
+let drawerStripSent = false;
+function drawerVisible() {
+  // The HTML panel on screen: strip taken and not suspended
+  // under a modal (v0.19.2). Watermark and paint logic ask
+  // this; geometry asks drawerStripOccupied().
+  return drawerStripOccupied() && !drawerHiddenByModal;
+}
+function paintDrawer() {
+  const vis = drawerVisible();
+  const showInbox = vis && (drawerState === "inbox" || drawerState === "inboxPinned");
+  const showDl = vis && (drawerState === "downloads" || drawerState === "downloadsOverPin");
+  if (!showInbox) hideInboxMenu();
+  if (!showDl) hideDlMenu();
+  inboxPanel.hidden = !showInbox;
+  dlPanel.hidden = !showDl;
+  const pinBtn = el("inboxPinBtn");
+  pinBtn.classList.toggle("on", inboxPinnedPref);
+  pinBtn.setAttribute("aria-pressed", inboxPinnedPref ? "true" : "false");
+  pinBtn.title = inboxPinnedPref ? "Lepas pin panel notifikasi" : "Pin panel notifikasi";
+  pinBtn.setAttribute("aria-label", pinBtn.title);
+  el("inboxBtn").setAttribute("aria-expanded", showInbox ? "true" : "false");
+  el("dlBtn").setAttribute("aria-expanded", showDl ? "true" : "false");
+}
+async function syncDrawerStrip() {
+  const occupied = drawerStripOccupied();
+  document.body.classList.toggle("drawerOccupied", occupied);
+  // Frozen while a modal owns the screen (v0.19.2): the Rust
+  // flag keeps the pre-modal geometry until closePanels
+  // syncs the final state with the panes still parked.
+  if (!modalOpen && occupied !== drawerStripSent) {
+    drawerStripSent = occupied;
+    await invoke("set_drawer_open", { open: occupied }).catch(() => {});
+  }
+  layoutSplitChrome();
+  paintCrashPanel();
+  paintLoadBars();
+}
+// Show a drawer state. `animate` is false for content swaps
+// (notifications <-> downloads over the pin) and for panels
+// returning from suspension, so the slide-in never replays
+// when only the content changed. Focus moves only when the
+// user explicitly opened or pinned (opts.focus).
+// The inbox just became visible after being swapped away or
+// suspended: entries that arrived meanwhile are unread, so
+// snapshot them for their dots, then move the watermark —
+// visible means read, exactly as opening the drawer always
+// meant. Defined here, used by every return path.
+function inboxBecameVisible() {
+  if (!drawerVisible()) return;
+  if (drawerState !== "inbox" && drawerState !== "inboxPinned") return;
+  inboxUnreadSnapshot = new Set(inboxItems.filter(x => x.at_ms > inboxSeenAt));
+  renderInbox();
+  if (inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
+  saveInboxSeenAt();
+  renderInboxBadge(false);
+}
+async function showDrawer(state, opts) {
+  // No lock guard here: boot and import set the state while
+  // locked and paintDrawer keeps it behind the lock screen;
+  // the user-facing openers are unreachable while locked.
+  const prevState = drawerState;
+  drawerSeq++;
+  drawerClosing = false;
+  inboxPanel.classList.remove("closing");
+  dlPanel.classList.remove("closing");
+  const swap = drawerStripOccupied();
+  drawerState = state;
+  // A modal already up (import landing under Settings, the
+  // first-run picker at boot) keeps the drawer suspended
+  // until it closes; showDrawer never lifts a modal.
+  drawerHiddenByModal = allPanels.some(p => !p.hidden);
+  const panel = (state === "downloads" || state === "downloadsOverPin") ? dlPanel : inboxPanel;
+  panel.classList.toggle("noDrawerAnim", swap || !!(opts && opts.noAnim));
+  paintDrawer();
+  await syncDrawerStrip();
+  if (prevState === "downloadsOverPin" && state === "inboxPinned") inboxBecameVisible();
+  if (opts && opts.focus) {
+    const f = el(panel === dlPanel ? "dlMenuBtn" : "inboxMenuBtn");
+    if (f) f.focus();
+  }
+}
+// Close the drawer for good (temporary drawer dismissed, or
+// the pin released through inboxBtn / the X button). The exit
+// beat keeps the strip taken until the panel has slid out, so
+// the expanding service cannot cover it mid-slide — the same
+// order the old panel machinery used.
+async function closeDrawer() {
+  hideInboxMenu();
+  hideDlMenu();
+  if (drawerState === "closed" && !drawerClosing) { paintDrawer(); return; }
+  const panel = !inboxPanel.hidden ? inboxPanel : (!dlPanel.hidden ? dlPanel : null);
+  const seq = ++drawerSeq;
+  drawerState = "closed";
+  drawerReturn = null;
+  if (panel) {
+    drawerClosing = true;
+    panel.classList.add("closing");
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    await new Promise(r => setTimeout(r, reduced ? 0 : 115));
+    if (seq !== drawerSeq) return; // reopened mid-beat
+    panel.hidden = true;
+    panel.classList.remove("closing");
+    drawerClosing = false;
+  }
+  paintDrawer();
+  await syncDrawerStrip();
+}
+// Persist the pin preference (sodium.inboxPinned rides
+// CFG_KEYS, so it survives the config mirror, export and
+// import; only the exact value "1" means pinned).
+function saveInboxPinnedPref() {
+  if (inboxPinnedPref) localStorage.setItem("sodium.inboxPinned", "1");
+  else localStorage.removeItem("sodium.inboxPinned");
+  scheduleConfigSave();
+}
+// Re-read the preference after the config mirror or an import
+// replaced localStorage, and put the drawer where the new
+// preference says — without stealing focus. Called once boot
+// restore finished, and after an import's modal has closed.
+async function applyInboxPinnedPref() {
+  inboxPinnedPref = localStorage.getItem("sodium.inboxPinned") === "1";
+  if (!drawerBootReady) { paintDrawer(); return; }
+  if (inboxPinnedPref) {
+    if (drawerState === "closed" || drawerState === "inbox" || drawerState === "downloads") {
+      inboxUnreadSnapshot = new Set(inboxItems.filter(x => x.at_ms > inboxSeenAt));
+      renderInbox();
+      await showDrawer("inboxPinned", { noAnim: true });
+      if (drawerVisible() && inboxItems.length) {
+        inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
+        saveInboxSeenAt();
+        renderInboxBadge(false);
+      }
+    } else {
+      paintDrawer();
+      await syncDrawerStrip();
+    }
+  } else if (drawerState === "inboxPinned" || drawerState === "downloadsOverPin") {
+    await closeDrawer();
+  } else {
+    paintDrawer();
+    await syncDrawerStrip();
+  }
+}
+// An outside press (UI click outside the drawer, or a press on
+// the service page reported through page-pointer): downloads
+// over the pin fall back to the pinned notifications, a
+// temporary drawer closes, the pinned panel itself ignores
+// it. Sidebar presses are judged by the caller: they are
+// switch commands, but they still collapse downloads-over-pin.
+function drawerOutsidePress() {
+  if (drawerState === "downloadsOverPin") {
+    showDrawer("inboxPinned", { noAnim: true });
+  } else if (drawerState === "inbox" || drawerState === "downloads") {
+    closeDrawer();
+  }
+}
+
+// Dismissing the quick switcher WITHOUT choosing (Escape /
+// outside click) hands keyboard focus back to the active
+// service webview (v0.16.7): while the palette is up, the UI
+// webview holds the OS focus, and focus() inside this page
+// cannot move it across native webview controls — Rust has
+// to set_focus the service again, the mirror image of the
+// global-shortcut handler focusing the UI on the way in.
+// Choosing a row never lands here: activateQuick and the
+// quick actions close the palette themselves, and the switch
+// they run focuses the target service. If another panel took
+// over during the exit beat, focus stays where it is.
+async function dismissQuickSwitch() {
+  await closePanels();
+  if (allPanels.every(p => p.hidden)) {
+    invoke("focus_active_service").catch(() => {});
+  }
 }
 
 // Clicking outside an open panel (welcome area, top bar) closes it.
@@ -800,13 +1314,34 @@ document.addEventListener("click", (e) => {
   // fire until the drop lands (review point, v0.12.0).
   if (mgDrag) return;
   const open = allPanels.find(p => !p.hidden);
-  if (!open) return;
-  // Use composedPath: a handler may detach e.target mid-click.
-  if (path.includes(open)) return;
-  if (path.some(n => n && n.id === "sidebar")) return;
-  if (open === confirmPanel && confirmReturnTo) { cancelConfirm(); return; }
-  if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
-  closePanels();
+  if (open) {
+    // Use composedPath: a handler may detach e.target mid-click.
+    if (path.includes(open)) return;
+    if (path.some(n => n && n.id === "sidebar")) return;
+    if (open === confirmPanel && confirmReturnTo) { cancelConfirm(); return; }
+    if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
+    // R34: an outside click on a typed group name asks first.
+    if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
+    if (open === settingsPanel && settingsReturnEditId) { closeSettingsOrReturn(); return; }
+    if (open === quickPanel) { dismissQuickSwitch(); return; }
+    closePanels();
+    return;
+  }
+  // No modal: judge the drawer (v0.19.0). Clicks inside the
+  // drawer (download actions included) and on its two top-bar
+  // toggle buttons are the drawer's own business. A sidebar
+  // click is a switch command: it collapses downloads-over-pin
+  // back to the pin but never dismisses the pin itself, and a
+  // temporary drawer is left to switchTo. Anything else is an
+  // outside press.
+  if (drawerState === "closed") return;
+  if (path.includes(inboxPanel) || path.includes(dlPanel)) return;
+  if (path.includes(el("inboxBtn")) || path.includes(el("dlBtn"))) return;
+  if (path.some(n => n && n.id === "sidebar")) {
+    if (drawerState === "downloadsOverPin") showDrawer("inboxPinned", { noAnim: true });
+    return;
+  }
+  drawerOutsidePress();
 });
 
 // Read a user-picked icon image (.jpg/.jpeg/.png/.ico) and return a data
@@ -895,8 +1430,10 @@ function isYouTubeService(s) {
 
 // The right-click menu is a panel like the others: opening it
 // hides the service webviews; it shows as a centred modal.
-async function openCtx(s) {
+let ctxFromParked = false;
+async function openCtx(s, fromParked) {
   ctxService = s;
+  ctxFromParked = !!fromParked;
   el("ctxTitle").textContent = s.name;
   el("ctxPin").textContent = pinned.has(s.id) ? "Unpin" : "Pin (tetap hidup buat notif)";
   el("ctxDisable").textContent = disabled.has(s.id) ? "Aktifkan lagi" : "Nonaktifkan (matikan total sementara)";
@@ -926,19 +1463,32 @@ function popBadge(bd) {
   bd._popTimer = setTimeout(() => bd.classList.remove("pop"), 180);
 }
 
+// The two service lists (v0.19.0): the main rail holds every
+// enabled service in stored order; disabled services park in
+// the grid behind the button at the rail's foot. The stored
+// array order never changes for display, and Ctrl+Tab /
+// Ctrl+1..9 follow the rail list.
+function railServices() {
+  return services.filter(s => !disabled.has(s.id));
+}
+function parkedServices() {
+  return services.filter(s => disabled.has(s.id));
+}
+
 // Local badge update for one service tile (v0.8.6): an unread
 // change touches only that tile's badge instead of re-rendering
-// the whole sidebar. Falls back to a full render if the tile is
-// not in the DOM (cannot happen in practice: counts only arrive
-// for services, and every service renders a tile).
+// the whole sidebar. A parked disabled service has no tile
+// and never shows unread (v0.19.0), so its count is dropped
+// here instead of forcing a render.
 function updateBadge(id, popped) {
+  if (disabled.has(id)) return;
   const btn = nav.querySelector('.svc[data-svc="' + id + '"]');
   if (!btn) { render(); return; }
   let bd = btn.querySelector(".badge");
   // Mode Senyap (v0.13.0): hidden while silence is effective
   // (the count in the unread map is untouched).
   const n = muteOnNow() ? 0 : (unread.get(id) || 0);
-  if (!n || disabled.has(id)) {
+  if (!n) {
     if (bd) bd.remove();
     return;
   }
@@ -954,9 +1504,18 @@ function updateBadge(id, popped) {
 
 function render() {
   document.body.classList.toggle("showNames", showNames);
+  // Keep the rail's scroll position across the rebuild below:
+  // innerHTML wipes the scroll offset, and without this a user
+  // scrolled to the bottom is yanked back to the top on every
+  // switch, rename or group move.
+  const savedScrollTop = nav.scrollTop;
   nav.innerHTML = "";
   let prevGroup = null;
-  for (const s of services) {
+  // Only enabled services ride the rail (v0.19.0); disabled
+  // ones park behind the foot button. Separators are computed
+  // from the visible neighbours, so a group whose members all
+  // parked leaves no orphan hairline behind.
+  for (const s of railServices()) {
     // Group separator: a hairline between two neighbours whose
     // groups differ (when at least one of them is grouped). The
     // divider that introduces a named group carries the group:
@@ -989,9 +1548,9 @@ function render() {
     }
     prevGroup = g;
     const b = document.createElement("button");
-    b.className = "svc" + (s.id === activeId ? " active" : "") + (disabled.has(s.id) ? " disabled" : "");
+    b.className = "svc" + (s.id === activeId ? " active" : "");
     b.dataset.svc = s.id;
-    b.title = s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (disabled.has(s.id) ? " (nonaktif, klik untuk mengaktifkan lagi)" : "");
+    b.title = s.name + (pinned.has(s.id) ? " (pinned - tetap hidup)" : "") + (crashedServices.has(s.id) ? " (berhenti, klik untuk memulihkan)" : "");
     b.setAttribute("aria-label", b.title);
     if (s.img) {
       const im = document.createElement("img");
@@ -1015,25 +1574,22 @@ function render() {
       const nm = document.createElement("span");
       nm.className = "svcName";
       nm.textContent = s.name;
+      nm.title = s.name;
+      nm.dir = "auto";
       b.appendChild(nm);
     }
+    if (crashedServices.has(s.id)) {
+      const cm = document.createElement("span"); cm.className = "crashMark"; b.appendChild(cm);
+    }
     const n = unread.get(s.id);
-    if (n && !disabled.has(s.id) && !muteOnNow()) {
+    if (n && !muteOnNow()) {
       const bd = document.createElement("span");
       bd.className = "badge";
       bd.textContent = n > 99 ? "99+" : String(n);
       b.appendChild(bd);
       if (s.id === popId) popBadge(bd);
     }
-    b.addEventListener("click", async (e) => {
-      if (disabled.has(s.id)) {
-        // Disabled services cannot be opened; a click opens the menu
-        // where "Aktifkan lagi" lives, so the way back is one click away.
-        await openCtx(s);
-        return;
-      }
-      switchTo(s);
-    });
+    b.addEventListener("click", () => switchTo(s));
     b.addEventListener("contextmenu", async (e) => {
       e.preventDefault();
       await openCtx(s);
@@ -1047,16 +1603,153 @@ function render() {
     nav.appendChild(b);
   }
   popId = null;
+  // Restore the scroll position saved above, before the pill
+  // measures the active tile (its rect depends on the scroll).
+  nav.scrollTop = savedScrollTop;
   positionPill(false);
   refreshNotifBtn();
   refreshSplitBtn();
+  paintNavButtons();
+  paintCrashPanel();
   if (splitOn && !companionId) renderSplitPicker();
   // Force the companion strip to repaint below: a rename or
   // icon edit must reach it even though the companion id did
   // not change.
   barRenderedKey = null;
   layoutSplitChrome();
+  updateSvcFades();
+  paintParkedBtn();
+  if (!parkedPanel.hidden) renderParkedGrid();
+  paintLoadBars();
 }
+
+// Parked disabled services (v0.19.0): one button at the foot
+// of the rail, above Tambah, opens a modal grid of every
+// disabled service — modal because an HTML panel cannot float
+// over a native service webview. The button only exists while
+// something is parked; the grid still answers honestly if it
+// empties while open (activation, deletion, import).
+function paintParkedBtn() {
+  const btn = el("parkedBtn");
+  const n = parkedServices().length;
+  btn.hidden = n === 0;
+  el("parkedCount").textContent = n > 99 ? "99+" : String(n);
+  btn.title = "Layanan nonaktif (" + n + ")";
+  btn.setAttribute("aria-label", "Buka layanan nonaktif, " + n + " layanan");
+}
+// Parked sections keep the stored service order. A new
+// section starts whenever the group changes, so interleaved
+// groups stay where the user put them instead of being sorted
+// for display. Pure apart from groupOf, so the logic test can
+// cover the sectioning.
+function parkedSections(parked) {
+  const sections = [];
+  for (const s of parked) {
+    const g = groupOf(s);
+    const last = sections[sections.length - 1];
+    if (!last || last.group !== g) sections.push({ group: g, services: [s] });
+    else last.services.push(s);
+  }
+  return sections;
+}
+function renderParkedGrid() {
+  const grid = el("parkedGrid");
+  grid.innerHTML = "";
+  const parked = parkedServices();
+  if (!parked.length) {
+    const d = document.createElement("div");
+    d.className = "parkedEmpty";
+    d.textContent = "Tidak ada layanan nonaktif. Semua layanan tampil di sidebar. Nonaktifkan layanan dari klik kanan ikonnya atau dari Pengaturan, nanti ikonnya parkir di sini.";
+    grid.appendChild(d);
+    return;
+  }
+  const hasNamedGroup = parked.some(s => groupOf(s));
+  for (const section of parkedSections(parked)) {
+    const wrap = document.createElement("section");
+    wrap.className = "parkedSection";
+    // "LAINNYA" only labels the ungrouped run of a mixed
+    // panel; an all-ungrouped panel needs no heading at all.
+    if (section.group || hasNamedGroup) {
+      const h = document.createElement("h3");
+      h.className = "parkedGroupHead";
+      h.textContent = section.group || "Lainnya";
+      h.dir = "auto";
+      wrap.appendChild(h);
+    }
+    const list = document.createElement("ul");
+    list.className = "parkedGrid";
+    for (const s of section.services) {
+      const card = document.createElement("li");
+      card.className = "parkedCard";
+      const t = document.createElement("button");
+      t.type = "button";
+      t.className = "parkedMain";
+      t.title = "Aktifkan dan buka " + s.name;
+      t.setAttribute("aria-label", t.title);
+      const ic = document.createElement("span");
+      ic.className = "parkedIcon";
+      ic.setAttribute("aria-hidden", "true");
+      if (s.img) {
+        const im = document.createElement("img");
+        im.className = "parkedIconImg";
+        im.src = s.img; im.alt = "";
+        const f = imgFilter(s); if (f) im.style.filter = f;
+        im.onerror = () => { im.replaceWith(iconVisual(s, 20)); if (s.color) ic.style.background = s.color; };
+        ic.appendChild(im);
+      } else {
+        ic.appendChild(iconVisual(s, 20));
+        if (s.color) ic.style.background = s.color;
+      }
+      const nm = document.createElement("span");
+      nm.className = "parkedName";
+      nm.textContent = s.name;
+      nm.title = s.name;
+      nm.dir = "auto";
+      const on = document.createElement("span");
+      on.className = "parkedActivate";
+      on.textContent = "Aktifkan";
+      // No unread badge and no pin dot here: a parked service
+      // is not running, and its pin only matters again once it
+      // is back on the rail.
+      t.append(ic, nm, on);
+      t.addEventListener("click", async () => {
+        await setServiceDisabled(s, false);
+        await closePanels();
+        switchTo(s);
+      });
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "parkedMore";
+      more.textContent = "⋯";
+      more.title = "Pilihan lain untuk " + s.name;
+      more.setAttribute("aria-label", more.title);
+      more.addEventListener("click", async () => {
+        await openCtx(s, true);
+      });
+      const openMenu = async (e) => {
+        e.preventDefault();
+        await openCtx(s, true);
+      };
+      card.addEventListener("contextmenu", openMenu);
+      t.addEventListener("keydown", async (e) => {
+        if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) await openMenu(e);
+      });
+      card.append(t, more);
+      list.appendChild(card);
+    }
+    wrap.appendChild(list);
+    grid.appendChild(wrap);
+  }
+}
+async function openParked() {
+  renderParkedGrid();
+  await openPanel(parkedPanel);
+  const first = parkedPanel.querySelector(".parkedMain") || el("parkedDone");
+  if (first) first.focus();
+}
+el("parkedBtn").addEventListener("click", openParked);
+el("parkedClose").addEventListener("click", closePanels);
+el("parkedDone").addEventListener("click", closePanels);
 
 // Discord-style active indicator: a small accent pill at the left
 // edge of the rail that slides to the active service icon.
@@ -1079,8 +1772,17 @@ function positionPill(instant) {
   }
   pillShown = true;
 }
-nav.addEventListener("scroll", () => positionPill(true));
-window.addEventListener("resize", () => positionPill(true));
+// Sidebar scroll cue (v0.17.3, Opsi B): a fade at the bottom of the
+// rail while more services sit below the fold, and at the top once
+// scrolled down. The fades are pointer-events:none, so tiles stay
+// clickable through them. The 1px slack absorbs sub-pixel rounding.
+function updateSvcFades() {
+  const canScroll = nav.scrollHeight > nav.clientHeight + 1;
+  svcFadeTop.hidden = !canScroll || nav.scrollTop <= 1;
+  svcFadeBottom.hidden = !canScroll || nav.scrollTop + nav.clientHeight >= nav.scrollHeight - 1;
+}
+nav.addEventListener("scroll", () => { positionPill(true); updateSvcFades(); });
+window.addEventListener("resize", () => { positionPill(true); updateSvcFades(); });
 
 // Session usage order for the command palette's "Terakhir
 // dipakai" (v0.16.0): service ids, most recent first, kept
@@ -1100,6 +1802,16 @@ function noteRecentUse(id) {
 // lifecycle race the Rust mutex now prevents at the source).
 let switchSeq = 0;
 
+// Keep the active tile visible in the rail (v0.17.3): switching
+// from the keyboard, the palette or a group to a service below
+// the fold scrolls the rail to it. Instant (behavior "auto"),
+// so reduced-motion stays safe; "nearest" only scrolls when
+// the tile is actually out of view.
+function scrollActiveTileIntoView() {
+  const active = nav.querySelector(".svc.active");
+  if (active) active.scrollIntoView({ block: "nearest", behavior: "auto" });
+}
+
 async function switchTo(s) {
   const mySwitch = ++switchSeq;
   if (disabled.has(s.id)) return;
@@ -1108,6 +1820,12 @@ async function switchTo(s) {
   // asks first instead of being discarded silently.
   if (editIsDirty()) { confirmDiscardEdit(() => switchTo(s)); return; }
   if (allPanels.some(p => !p.hidden)) await closePanels();
+  // Drawer on a switch (v0.19.0): a temporary drawer closes
+  // as it always did; downloads over the pin collapse back to
+  // the pinned notifications; the pinned panel itself stays
+  // put across switches, Ctrl+Tab included.
+  if (drawerState === "inbox" || drawerState === "downloads") await closeDrawer();
+  else if (drawerState === "downloadsOverPin") await showDrawer("inboxPinned", { noAnim: true });
   // Split view: "switching" to the service that is currently
   // the companion swaps the two panes instead of switching —
   // the companion becomes the main service and the main becomes
@@ -1125,10 +1843,13 @@ async function switchTo(s) {
     noteRecentUse(s.id);
     el("activeName").textContent = s.name;
     render();
+    scrollActiveTileIntoView(); positionPill(true);
     showZoom();
+    invoke("service_nav_state", { id: s.id }).catch(() => {});
     return;
   }
   activeId = s.id; render();
+  scrollActiveTileIntoView(); positionPill(true);
   localStorage.setItem("sodium.lastActive", s.id); scheduleConfigSave();
   noteRecentUse(s.id);
   el("activeName").textContent = s.name;
@@ -1140,6 +1861,7 @@ async function switchTo(s) {
     await invoke("set_service_zoom", { id: s.id, scale: zoomFor(s.id) });
     await invoke("switch_service", { id: s.id, url: s.url });
     showZoom();
+    invoke("service_nav_state", { id: s.id }).catch(() => {});
     const alive = await invoke("alive_services");
     el("ramNote").textContent = "";
     el("ramNote").classList.remove("error");
@@ -1173,15 +1895,18 @@ function instanceCount(cat) {
 
 // Add one instance of a catalog service. The first keeps the catalog
 // id and name; further instances (another account) get the smallest
-// free number: "WhatsApp 2", "WhatsApp 3", ... Each instance is its
-// own service with its own empty profile folder, so logins never mix.
+// free number in the NAME: "WhatsApp 2", "WhatsApp 3", ... The id of
+// a further instance is minted random (v0.16.6): numbering it from
+// the name let a renamed-away "WhatsApp 2" hand its id to the next
+// add, producing a duplicate. Each instance is its own service with
+// its own empty profile folder, so logins never mix.
 function addCatalogService(cat) {
   let id = cat.id;
   let name = cat.name;
   if (instanceCount(cat) > 0) {
     let n = 2;
     while (services.some(s => s.name === cat.name + " " + n)) n++;
-    id = cat.id + "-" + n;
+    id = mintServiceId(cat.id + "-", new Set(services.map(s => s.id)));
     name = cat.name + " " + n;
   }
   const svc = { id, name, url: cat.url, icon: cat.name.slice(0, 2), color: cat.color, iconColor: "#ffffff" };
@@ -1192,6 +1917,10 @@ function addCatalogService(cat) {
   render();
   markOnboarded();
   return instanceCount(cat);
+}
+
+function catalogAddedName(catName, count) {
+  return count > 1 ? catName + " " + count : catName;
 }
 
 function renderPicker() {
@@ -1222,6 +1951,9 @@ function renderPicker() {
       const n = addCatalogService(cat);
       badge.textContent = "\u00d7" + n;
       badge.hidden = false;
+      // S16 (v0.17.2): say what was added — the panel stays
+      // open for adding more, but the click is no longer silent.
+      showToast(catalogAddedName(cat.name, n) + " ditambahkan.");
     });
     grid.appendChild(t);
   }
@@ -1248,6 +1980,9 @@ async function openPicker() {
 el("ctxPin").addEventListener("click", async () => {
   if (!ctxService) return;
   togglePin(ctxService);
+  // From the parked grid (v0.19.0), simple toggles hand the
+  // user back to the grid they came from.
+  if (ctxFromParked && parkedServices().length) { await openParked(); return; }
   await closePanels();
 });
 el("ctxSplit").addEventListener("click", async () => {
@@ -1258,12 +1993,15 @@ el("ctxSplit").addEventListener("click", async () => {
   // the service simply becomes the main one.
   if (!activeId) { switchTo(s); return; }
   if (!splitOn) await enterSplit(false);
-  if (!splitOn) return; // the gate failed between menu and click
+  // R36: the gate can still fail between menu and click — say
+  // so instead of returning to the service without a word.
+  if (!splitOn) { showToast("Tampilan split tidak tersedia di ukuran jendela ini."); return; } // the gate failed between menu and click
   if (companionId !== s.id) await setCompanion(s);
 });
 el("ctxDisable").addEventListener("click", async () => {
   if (!ctxService) return;
   await setServiceDisabled(ctxService, !disabled.has(ctxService.id));
+  if (ctxFromParked && parkedServices().length) { await openParked(); return; }
   await closePanels();
 });
 el("ctxManage").addEventListener("click", async () => {
@@ -1330,18 +2068,53 @@ el("cIconFile").addEventListener("change", async (e) => {
   } catch { /* unreadable file: keep the glyph / initials icon */ }
 });
 el("cName").addEventListener("input", () => { el("customErr").hidden = true; });
-el("cUrl").addEventListener("input", () => { el("customErr").hidden = true; });
+el("cUrl").addEventListener("input", () => { el("customErr").hidden = true; el("customHttpWarn").hidden = !isInsecureUrl(el("cUrl").value); });
 el("customAdd").addEventListener("click", async () => {
   const name = el("cName").value.trim();
-  let url = el("cUrl").value.trim();
+  const rawUrl = el("cUrl").value.trim();
   // Empty name/URL used to stop silently; say what is missing,
   // inline, and focus the first invalid field.
   const cerr = el("customErr");
   if (!name) { cerr.textContent = "Nama layanan wajib diisi."; cerr.hidden = false; el("cName").focus(); return; }
-  if (!url) { cerr.textContent = "URL layanan wajib diisi."; cerr.hidden = false; el("cUrl").focus(); return; }
+  if (!rawUrl) { cerr.textContent = "URL layanan wajib diisi."; cerr.hidden = false; el("cUrl").focus(); return; }
+  const checked = validateServiceUrl(rawUrl);
+  if (!checked.ok) { cerr.textContent = checked.error; cerr.hidden = false; el("cUrl").focus(); return; }
   cerr.hidden = true;
-  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
-  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + Date.now().toString(36);
+  const url = checked.url;
+  // Simpan (dipakai jalur langsung dan jalur konfirmasi HTTP):
+  // duplikat tetap ditanya sekali, seperti sebelumnya.
+  const save = async () => {
+    const dup = serviceUrlInUse(checked.key, null);
+    if (dup) {
+      // Same URL, new service: usually a second account (fine),
+      // sometimes a typo (not fine) — ask once, then proceed.
+      openConfirm({
+        title: "URL sudah dipakai",
+        body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Tambah sebagai layanan baru?",
+        okLabel: "Tetap tambah",
+        returnTo: pickerPanel,
+        onOk: async () => { await addCustomService(name, url); },
+      });
+      return;
+    }
+    await addCustomService(name, url);
+  };
+  // Peringatan HTTP (v0.18.2): URL http:// (termasuk localhost)
+  // tetap diizinkan, tapi minta konfirmasi sekali lagi sebelum simpan.
+  if (isInsecureUrl(url)) {
+    openConfirm({
+      title: "Koneksi tidak aman",
+      body: "Layanan ini memakai http://, bukan https:// — data yang dikirim bisa disadap di jaringan. Lanjutkan hanya bila kamu percaya jaringan ini.",
+      okLabel: "Tetap tambah",
+      returnTo: pickerPanel,
+      onOk: save,
+    });
+    return;
+  }
+  await save();
+});
+async function addCustomService(name, url) {
+  const id = mintServiceId(slugPrefix(name) + "-", new Set(services.map(s => s.id)));
   const svc = { id, name, url, icon: name.slice(0, 2) };
   if (customGlyph) svc.glyph = customGlyph;
   if (customImg) svc.img = customImg;
@@ -1349,12 +2122,13 @@ el("customAdd").addEventListener("click", async () => {
   if (!customImg) fetchFaviconFor(svc);
   store.save(services); render();
   el("cName").value = ""; el("cUrl").value = "";
+  el("customHttpWarn").hidden = true;
   customGlyph = null;
   paintCustomGlyphs();
   clearCustomImg();
   markOnboarded();
   await closePanels();
-});
+}
 
 // Favicons for custom services, best effort in order: Google,
 // DuckDuckGo, the site's own /favicon.ico. CORS-readable results
@@ -1427,6 +2201,7 @@ async function setServiceDisabled(s, off) {
     if (splitOn && companionId === id) await clearCompanion();
     else if (splitOn && activeId === id) await exitSplit();
     disabled.add(id);
+    crashedServices.delete(id);
     await invoke("close_webview", { id });
     if (activeId === id) {
       activeId = null;
@@ -1444,18 +2219,22 @@ async function setServiceDisabled(s, off) {
 // next free number in the name ("WhatsApp 2", "WhatsApp 3", ...). No
 // session or cookie is copied, so the copy is a clean sign-in for a
 // different account. Pin and disabled state are per-service and are
-// not inherited: the new id is in neither set.
+// not inherited: the new id is in neither set. The copy is inserted
+// right under the source, so its group stays one block.
 function duplicateService(srcSvc) {
   const base = srcSvc.name.replace(/\s+\d+$/, "");
   let n = 2;
   while (services.some(s => s.name === base + " " + n)) n++;
-  const copy = { ...srcSvc, id: srcSvc.id + "-d" + Date.now().toString(36), name: base + " " + n };
+  const copy = { ...srcSvc, id: mintServiceId(srcSvc.id.slice(0, 55) + "-d", new Set(services.map(s => s.id))), name: base + " " + n };
   // The copy is a fresh service: it has not been asked about
   // permissions yet, so the first-open dialog appears for it too
   // (its inherited notif/media values become the dialog's initial
   // choices).
   delete copy.permAsked;
-  services.push(copy);
+  // The copy goes right under the source, so the group stays one
+  // block (v0.17.1: push to the end used to split the group in two).
+  const idx = services.indexOf(srcSvc);
+  services.splice(idx === -1 ? services.length : idx + 1, 0, copy);
   store.save(services);
   pushNotifPolicy(copy);
   pushMediaPolicy(copy);
@@ -1476,6 +2255,7 @@ async function deleteService(id) {
   store.save(services);
   if (pinned.has(id)) { pinned.delete(id); store.savePinned(pinned); invoke("set_pinned", { id, pinned: false }); }
   if (disabled.has(id)) { disabled.delete(id); store.saveDisabled(disabled); }
+  crashedServices.delete(id);
   if (activeId === id) {
     activeId = null;
     el("activeName").textContent = "Sodium";
@@ -1545,33 +2325,43 @@ function refreshGroupDatalist() {
   }
 }
 
-async function openEditDialog(s) {
-  editId = s.id;
-  editDraft = {
-    mode: s.img ? "image" : (s.glyph ? "glyph" : (s.brand ? "brand" : "text")),
-    glyph: s.glyph || "bag",
-    text: (s.icon && !/[^\x00-\x7F]/.test(s.icon)) ? s.icon : s.name.slice(0, 2),
-    img: s.img || null,
-    favicon: !!s.favicon,
-    hue: s.hue || 0,
-    color: s.color || "#262a33",
-    iconColor: s.iconColor || "#ffffff",
-  };
-  el("editName").value = s.name;
-  el("editUrl").value = s.url;
-  el("editGroup").value = s.group || "";
-  el("editPin").checked = pinned.has(s.id);
-  el("editDisabled").checked = disabled.has(s.id);
-  el("editNotif").value = notifModeOf(s);
-  el("editMedia").value = mediaModeOf(s);
-  el("editIconMsg").textContent = "";
-  el("editErr").hidden = true;
+async function openEditDialog(s, opts) {
+  // keepDraft (T4): returning from Settings via the Adblock
+  // door reopens the dialog with the unsaved draft intact —
+  // the form fields still hold the user's edits (the panel was
+  // only hidden, never rebuilt) and editDraft/editSnapshot are
+  // untouched. Rebuilding here would silently throw the draft
+  // away; retaking the snapshot would mark the dirty draft
+  // clean, so both are skipped in this mode.
+  const keep = !!(opts && opts.keepDraft && editId === s.id && editDraft && editSnapshot !== null);
+  if (!keep) {
+    editId = s.id;
+    editDraft = {
+      mode: s.img ? "image" : (s.glyph ? "glyph" : (s.brand ? "brand" : "text")),
+      glyph: s.glyph || "bag",
+      text: (s.icon && !/[^\x00-\x7F]/.test(s.icon)) ? s.icon : s.name.slice(0, 2),
+      img: s.img || null,
+      favicon: !!s.favicon,
+      hue: s.hue || 0,
+      color: s.color || "#262a33",
+      iconColor: s.iconColor || "#ffffff",
+    };
+    el("editName").value = s.name;
+    el("editUrl").value = s.url;
+    el("editGroup").value = s.group || "";
+    el("editPin").checked = pinned.has(s.id);
+    el("editDisabled").checked = disabled.has(s.id);
+    el("editNotif").value = notifModeOf(s);
+    el("editMedia").value = mediaModeOf(s);
+    el("editIconMsg").textContent = "";
+    el("editErr").hidden = true;
+  }
   el("editAdblockBtn").hidden = !isYouTubeService(s);
   refreshGroupDatalist();
   paintEditWarn();
   paintEditIcon();
   await openPanel(editPanel);
-  editSnapshot = editFormState();
+  if (!keep) editSnapshot = editFormState();
 }
 
 function paintEditWarn() {
@@ -1587,6 +2377,7 @@ function paintEditWarn() {
 }
 el("editUrl").addEventListener("input", paintEditWarn);
 el("editName").addEventListener("input", paintEditIcon);
+el("editGroup").addEventListener("input", () => upperGroupInput(el("editGroup")));
 el("editIconText").addEventListener("input", () => {
   if (!editDraft) return;
   editDraft.text = el("editIconText").value;
@@ -1599,6 +2390,8 @@ function paintSwatches(container, key) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "swatch" + (editDraft[key].toLowerCase() === c ? " sel" : "");
+    // R30: the selected swatch must be announced, not just tinted.
+    b.setAttribute("aria-pressed", editDraft[key].toLowerCase() === c ? "true" : "false");
     b.style.background = c;
     b.title = c;
     b.setAttribute("aria-label", "Warna " + c);
@@ -1613,6 +2406,8 @@ function paintGlyphGrid(container, selected, onPick) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "glyphBtn" + (key === selected ? " sel" : "");
+    // R30: the selected glyph must be announced, not just tinted.
+    b.setAttribute("aria-pressed", key === selected ? "true" : "false");
     b.title = GLYPH_LABELS[key] || key;
     b.setAttribute("aria-label", b.title);
     b.innerHTML = glyphSvg(key, 20, "currentColor");
@@ -1657,6 +2452,8 @@ function paintEditIcon() {
   el("modeImage").hidden = !editDraft.img;
   for (const b of el("editModes").querySelectorAll("button")) {
     b.classList.toggle("sel", b.dataset.mode === editDraft.mode);
+    // R30: the active icon mode must be announced, not just tinted.
+    b.setAttribute("aria-pressed", b.dataset.mode === editDraft.mode ? "true" : "false");
   }
   el("glyphGrid").hidden = editDraft.mode !== "glyph";
   if (editDraft.mode === "glyph") {
@@ -1738,11 +2535,22 @@ el("editAdblockBtn").addEventListener("click", async () => {
 el("editDuplicate").addEventListener("click", async () => {
   const s = services.find(x => x.id === editId);
   if (!s) return;
+  // S24: duplicating throws the draft away, like Batal — ask
+  // first when there is one (confirmDiscardEdit names the
+  // service, as it does for Batal).
+  if (editIsDirty()) {
+    confirmDiscardEdit(async () => { duplicateService(s); await openManage(); });
+    return;
+  }
   editId = null; editDraft = null; editSnapshot = null;
   duplicateService(s);
   await openManage();
 });
 el("editCancel").addEventListener("click", async () => {
+  // The explicit Batal button used to throw the draft away
+  // without asking, while the implicit ways out (Esc, outside
+  // click, switching service) all ask first (T3). Ask here too.
+  if (editIsDirty()) { confirmDiscardEdit(() => openManage()); return; }
   editId = null; editDraft = null; editSnapshot = null;
   await openManage();
 });
@@ -1752,21 +2560,37 @@ el("editSave").addEventListener("click", async () => {
   const s = services.find(x => x.id === editId);
   if (!s || !editDraft) return;
   const name = el("editName").value.trim();
-  let url = el("editUrl").value.trim();
+  const rawUrl = el("editUrl").value.trim();
   // Empty name/URL used to stop silently; say what is missing,
   // inline, and focus the first invalid field.
   const eerr = el("editErr");
   if (!name) { eerr.textContent = "Nama layanan wajib diisi."; eerr.hidden = false; el("editName").focus(); return; }
-  if (!url) { eerr.textContent = "URL layanan wajib diisi."; eerr.hidden = false; el("editUrl").focus(); return; }
+  if (!rawUrl) { eerr.textContent = "URL layanan wajib diisi."; eerr.hidden = false; el("editUrl").focus(); return; }
+  const checked = validateServiceUrl(rawUrl);
+  if (!checked.ok) { eerr.textContent = checked.error; eerr.hidden = false; el("editUrl").focus(); return; }
   eerr.hidden = true;
-  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+  const url = checked.url;
+  const dup = serviceUrlInUse(checked.key, s.id);
+  if (dup) {
+    openConfirm({
+      title: "URL sudah dipakai",
+      body: "URL ini sudah dipakai layanan \"" + dup.name + "\". Simpan \"" + name + "\" dengan URL yang sama?",
+      okLabel: "Tetap simpan",
+      returnTo: editPanel,
+      onOk: async () => { await saveEditService(s, name, url); },
+    });
+    return;
+  }
+  await saveEditService(s, name, url);
+});
+async function saveEditService(s, name, url) {
   const urlChanged = url !== s.url;
   const wasDisabled = disabled.has(s.id);
   const wantDisabled = el("editDisabled").checked;
   const wantPin = el("editPin").checked;
 
   s.name = name;
-  const grp = el("editGroup").value.trim();
+  const grp = normalizeGroupName(el("editGroup").value);
   if (grp) s.group = grp; else delete s.group;
   // A group name typed here joins the persistent group list
   // (v0.8.8), so the group survives even its last service leaving.
@@ -1833,7 +2657,7 @@ el("editSave").addEventListener("click", async () => {
   if (wantDisabled !== wasDisabled) await setServiceDisabled(s, wantDisabled);
   render();
   await openManage();
-});
+}
 
 // ------------------------------------------------------------------
 // Small confirm dialog (used for service deletion from the Kelola
@@ -1851,10 +2675,25 @@ function openConfirm({ title, body, okLabel, onOk, fromManage, returnTo }) {
   confirmAction = onOk || null;
   confirmFromManage = !!fromManage;
   confirmReturnTo = returnTo || null;
+  // A confirm opened from the notification drawer (v0.19.0)
+  // suspends the drawer instead of closing it: remember the
+  // exact drawer state so cancelling hands it back, pinned
+  // or temporary alike.
+  if (returnTo === inboxPanel &&
+      (drawerState === "inbox" || drawerState === "inboxPinned")) {
+    drawerReturn = drawerState;
+  }
   openPanel(confirmPanel);
 }
 async function cancelConfirm() {
   confirmAction = null;
+  if (confirmReturnTo === inboxPanel) {
+    // Back to the drawer: closePanels restores drawerReturn.
+    confirmReturnTo = null;
+    confirmFromManage = false;
+    await closePanels();
+    return;
+  }
   if (confirmReturnTo) {
     const p = confirmReturnTo;
     confirmReturnTo = null;
@@ -1870,8 +2709,16 @@ el("confirmOk").addEventListener("click", async () => {
   const f = confirmAction;
   const back = confirmFromManage;
   confirmAction = null; confirmFromManage = false; confirmReturnTo = null;
+  drawerReturn = null; // the action decides where we land
+  if (drawerState === "inbox" || drawerState === "downloads") drawerState = "closed";
   await closePanels();
-  if (f) await f();
+  // A throwing action used to skip the return trip below (T5):
+  // guard it so the user always lands back where the dialog
+  // promised, and say what failed instead of vanishing.
+  if (f) {
+    try { await f(); }
+    catch (err) { showToast("Tindakan gagal: " + (err && err.message ? err.message : String(err || "gagal"))); }
+  }
   if (back) await openManage();
 });
 
@@ -1958,6 +2805,8 @@ function paintSettings() {
   el("settingsVersion").textContent = appVer ? "Sodium v" + appVer : "Sodium";
   el("updateSourceSel").value = getUpdateSource();
   paintSettingsSection();
+  paintSetGroups();
+  paintRestoreBackupBtn();
 }
 
 function paintSettingsSection() {
@@ -1978,6 +2827,74 @@ for (const b of settingsPanel.querySelectorAll(".setNavItem")) {
     paintSettingsSection();
   });
 }
+// Collapsible settings groups (v0.16.11; accordion v0.16.12):
+// folded state per group, kept in its own localStorage key — NOT
+// a CFG_KEYS entry, because UI presentation state must never ride
+// config import/export. Default (v0.16.12): every group closed;
+// only a stored `false` entry means open. Accordion per section:
+// opening one group closes the others in the same section.
+const SET_COLLAPSED_KEY = "sodium.setCollapsed";
+function readSetCollapsed() {
+  try {
+    const v = JSON.parse(localStorage.getItem(SET_COLLAPSED_KEY) || "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+function paintSetGroups() {
+  const collapsed = readSetCollapsed();
+  for (const g of settingsPanel.querySelectorAll(".setGroup[data-group]")) {
+    const open = collapsed[g.dataset.group] === false;
+    g.dataset.open = open ? "true" : "false";
+    const head = g.querySelector(".setGroupHead");
+    if (head) head.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+}
+// Open one settings group (and close its siblings in the same
+// section, like a head click does), persisting the state. Used
+// when code opens a form that lives inside a group — the form
+// must be visible, not hidden inside a folded group (T2).
+function openSetGroup(name) {
+  const g = settingsPanel.querySelector('.setGroup[data-group="' + name + '"]');
+  if (!g) return;
+  const collapsed = readSetCollapsed();
+  const section = g.closest(".setSection");
+  const siblings = section ? section.querySelectorAll(".setGroup[data-group]") : [];
+  for (const other of siblings) {
+    if (other === g) continue;
+    other.dataset.open = "false";
+    const otherHead = other.querySelector(".setGroupHead");
+    if (otherHead) otherHead.setAttribute("aria-expanded", "false");
+    collapsed[other.dataset.group] = true;
+  }
+  g.dataset.open = "true";
+  const head = g.querySelector(".setGroupHead");
+  if (head) head.setAttribute("aria-expanded", "true");
+  collapsed[name] = false;
+  try { localStorage.setItem(SET_COLLAPSED_KEY, JSON.stringify(collapsed)); } catch {}
+}
+for (const head of settingsPanel.querySelectorAll(".setGroupHead")) {
+  head.addEventListener("click", () => {
+    const g = head.closest(".setGroup");
+    if (!g || !g.dataset.group) return;
+    const collapsed = readSetCollapsed();
+    const nowOpen = g.dataset.open !== "true";
+    if (nowOpen) {
+      const section = g.closest(".setSection");
+      const siblings = section ? section.querySelectorAll(".setGroup[data-group]") : [];
+      for (const other of siblings) {
+        if (other === g) continue;
+        other.dataset.open = "false";
+        const otherHead = other.querySelector(".setGroupHead");
+        if (otherHead) otherHead.setAttribute("aria-expanded", "false");
+        collapsed[other.dataset.group] = true;
+      }
+    }
+    g.dataset.open = nowOpen ? "true" : "false";
+    head.setAttribute("aria-expanded", nowOpen ? "true" : "false");
+    collapsed[g.dataset.group] = !nowOpen;
+    try { localStorage.setItem(SET_COLLAPSED_KEY, JSON.stringify(collapsed)); } catch {}
+  });
+}
 // Tablist keyboard support: arrows move between sections and
 // activate them (automatic activation), Home/End jump.
 settingsPanel.querySelector(".settingsNav").addEventListener("keydown", (e) => {
@@ -1995,16 +2912,57 @@ settingsPanel.querySelector(".settingsNav").addEventListener("keydown", (e) => {
   paintSettingsSection();
   tabs[j].focus();
 });
-// Focus trap: while the settings panel is the top layer, Tab
-// cycles inside it. When another panel (edit dialog, confirm)
-// is open instead, the settings panel is hidden and this is
-// inert — the layering rule (only the top layer dismisses /
-// owns focus) falls out of the shared panel machinery.
+// Focus trap (T1): while a modal panel (class "picker") is the
+// top layer, Tab cycles inside it. The old trap lived here and
+// only checked the settings panel, so Tab escaped every other
+// dialog (edit, confirm, group prompt, ...) to the sidebar and
+// topbar behind the scrim — the scrim starts at left:76px,
+// top:44px, so those controls sit outside it and stay
+// reachable. Drawers (inbox/dl, class "drawer") are not modal —
+// the services stay visible beside them — so they are exempt.
+// The focus trap (v0.12.1, T1): Tab inside an open panel must
+// cycle within it.
+// S19 (v0.17.2): a candidate counts only if it is truly
+// visible — a collapsed Settings group keeps its controls
+// focusable in the layout tree (visibility:hidden still has an
+// offsetParent), so check the computed visibility too.
+// S21 (v0.17.2): the floating menus (group menu, download and
+// inbox dropdowns, notifications, silent mode) are not panels,
+// but a Tab keypress while one is open must stay inside it or
+// close it — never escape to the app behind.
+function trapCandidates(root) {
+  return [...root.querySelectorAll("button, input, select, [href], [tabindex]")]
+    .filter(n => {
+      if (n.disabled || n.tabIndex < 0 || n.offsetParent === null) return false;
+      const style = getComputedStyle(n);
+      return style.visibility !== "hidden" && style.display !== "none";
+    });
+}
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Tab" || settingsPanel.hidden) return;
-  if (allPanels.some(p => p !== settingsPanel && !p.hidden)) return;
-  const f = [...settingsPanel.querySelectorAll("button, input, select, [tabindex]")]
-    .filter(n => !n.disabled && n.tabIndex >= 0 && n.offsetParent !== null);
+  if (e.key !== "Tab") return;
+  // S21: a floating menu open means the tab cycle belongs to it.
+  const menu = [groupMenu, inboxMenu, dlMenu, notifMenu, muteMenu].find(m => !m.hidden);
+  if (menu) {
+    const items = trapCandidates(menu);
+    if (!items.length) return;
+    if (menu.contains(document.activeElement)) {
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    } else if (menu === inboxMenu) {
+      hideInboxMenu();
+    } else if (menu === dlMenu) {
+      hideDlMenu();
+    } else {
+      // Focus never entered the menu: Tab moves on and the
+      // menu closes, like an outside click.
+      closePanels();
+    }
+    return;
+  }
+  const open = allPanels.find(p => !p.hidden);
+  if (!open || !open.classList.contains("picker")) return;
+  const f = trapCandidates(open);
   if (!f.length) return;
   const first = f[0], last = f[f.length - 1];
   if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
@@ -2012,15 +2970,32 @@ document.addEventListener("keydown", (e) => {
 });
 
 el("settingsBtn").addEventListener("click", () => openSettings());
-el("settingsClose").addEventListener("click", async () => {
+// Sidebar lock button (v0.16.12): always visible. With a PIN
+// configured it locks at once; without one it opens Settings at
+// Keamanan and opens the PIN setup form.
+el("lockBtn").addEventListener("click", async () => {
+  if (lockConfigured) { lockApp(); return; }
+  await openSettings("keamanan");
+  openLockForm("setup");
+});
+// Leaving Settings back to the edit dialog it came from (the
+// Adblock door, T4): reopen the dialog with the unsaved draft
+// intact (keepDraft) instead of rebuilding it from the saved
+// service. The X button, Esc, and outside click all use this
+// same path, so no way out of Settings can silently drop the
+// draft. If the service was deleted while Settings was open,
+// the stashed draft belongs to nothing and is dropped.
+async function closeSettingsOrReturn() {
   const back = settingsReturnEditId;
   settingsReturnEditId = null;
   if (back) {
     const s = services.find(x => x.id === back);
-    if (s) { await openEditDialog(s); return; }
+    if (s) { await openEditDialog(s, { keepDraft: true }); return; }
+    editId = null; editDraft = null; editSnapshot = null;
   }
   await closePanels();
-});
+}
+el("settingsClose").addEventListener("click", async () => { await closeSettingsOrReturn(); });
 el("settingsUpdateBtn").addEventListener("click", () => {
   if (pendingLatest) { openPanel(updatePanel); return; }
   checkUpdate(true);
@@ -2030,11 +3005,14 @@ el("updateSourceSel").addEventListener("change", () => {
   localStorage.setItem("sodium.updateSource", v); scheduleConfigSave();
   // A pending result belongs to the old source: drop it so the dot
   // and the panel never offer an installer from the other repo.
-  // (The downloaded file itself stays in the download history.)
   pendingLatest = "";
   updateAssetUrl = "";
+  updateReleaseUrl = "";
+  updateAssetSha256 = "";
   installerPath = "";
+  installerVerified = false;
   refreshUpdateDot();
+  refreshUpdateButtons();
 });
 el("defaultZoomSel").addEventListener("change", () => {
   const v = parseFloat(el("defaultZoomSel").value);
@@ -2044,6 +3022,15 @@ el("defaultZoomSel").addEventListener("change", () => {
 });
 
 el("manageAdd").addEventListener("click", openPicker);
+el("manageFilter").addEventListener("input", () => renderManage());
+el("manageFilter").addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && el("manageFilter").value) {
+    e.preventDefault();
+    e.stopPropagation();
+    el("manageFilter").value = "";
+    renderManage();
+  }
+});
 el("showNamesToggle").addEventListener("change", () => {
   showNames = el("showNamesToggle").checked;
   localStorage.setItem("sodium.showNames", showNames ? "1" : "0"); scheduleConfigSave();
@@ -2055,10 +3042,17 @@ el("iconSizeSel").addEventListener("change", () => {
   applyIconSize();
   render();
 });
+el("themeSel").addEventListener("change", () => {
+  theme = el("themeSel").value === "glass" ? "glass" : "obsidian";
+  localStorage.setItem("sodium.theme", theme); scheduleConfigSave();
+  applyTheme();
+});
 
 const MG_ICONS = {
   edit: '<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
   trash: '<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>',
+  chevUp: '<polyline points="18 15 12 9 6 15"/>',
+  chevDown: '<polyline points="6 9 12 15 18 9"/>',
 };
 function mgIconButton(icon, cls, title, onClick) {
   const b = document.createElement("button");
@@ -2125,13 +3119,19 @@ function mgInsertPoint(clientY) {
 // One group header row inside the Kelola list. Non-empty groups
 // get one where their first row appears (mirroring the sidebar's
 // separators); empty groups get a dimmed one above their drop
-// slot. Right-click (or the context-menu key) opens the small
-// group menu — its only item deletes the group, and only for
-// empty groups.
-function mgGroupHeader(name, empty) {
+// slot. The header carries three visible icon buttons — rename,
+// move up, move down (v0.17.0 follow-up: the actions used to live
+// only in the right-click menu, which nothing hinted at). Delete
+// stays in the menu: it is rare and destructive, so one step
+// deeper is right for it. The menu keeps all four items as a
+// second path; the header itself is a plain container, not a
+// focusable button — the buttons are the tab stops.
+function mgGroupHeader(name, empty, filtering) {
   const h = document.createElement("div");
   h.className = "mgGroupHead" + (empty ? " empty" : "");
   h.dataset.group = name;
+  h.setAttribute("role", "group");
+  h.setAttribute("aria-label", "Kelompok " + name);
   const nm = document.createElement("span");
   nm.className = "mgGroupName";
   nm.textContent = name;
@@ -2142,11 +3142,24 @@ function mgGroupHeader(name, empty) {
     tag.textContent = "Kosong";
     h.appendChild(tag);
   }
+  const acts = document.createElement("span");
+  acts.className = "mgGroupActs";
+  const { canUp, canDown } = groupMoveState(name);
+  const ren = mgIconButton("edit", "", "Ganti nama kelompok " + name, async () => { await openGroupNamePrompt(name); });
+  ren.classList.add("mgGroupRename");
+  const up = mgIconButton("chevUp", "", "Pindah kelompok " + name + " ke atas", () => { moveGroup(name, -1); if (!focusGroupHeadButton(name, "mgGroupUp")) focusGroupHeadButton(name, "mgGroupRename"); });
+  up.classList.add("mgGroupUp");
+  up.disabled = !canUp || !!filtering;
+  if (filtering) up.title = "Urutan hanya bisa diubah tanpa saringan";
+  else if (!canUp) up.title = "Kelompok ini sudah paling atas";
+  const down = mgIconButton("chevDown", "", "Pindah kelompok " + name + " ke bawah", () => { moveGroup(name, 1); if (!focusGroupHeadButton(name, "mgGroupDown")) focusGroupHeadButton(name, "mgGroupRename"); });
+  down.classList.add("mgGroupDown");
+  down.disabled = !canDown || !!filtering;
+  if (filtering) down.title = "Urutan hanya bisa diubah tanpa saringan";
+  else if (!canDown) down.title = "Kelompok ini sudah paling bawah";
+  acts.append(ren, up, down);
+  h.appendChild(acts);
   h.title = "Kelompok " + name;
-  h.tabIndex = 0;
-  h.setAttribute("role", "button");
-  h.setAttribute("aria-haspopup", "menu");
-  h.setAttribute("aria-label", "Kelompok " + name + " — klik kanan atau tombol menu untuk opsi kelompok");
   h.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     openGroupMenu(name, h);
@@ -2160,20 +3173,62 @@ function mgGroupHeader(name, empty) {
   return h;
 }
 
+// After a group moves, the list re-renders and the header is a
+// new element: move focus to the same button on the new header
+// (same pattern as the row grip's keyboard reorder), so repeated
+// moves from the keyboard keep working without re-tabbing.
+function focusGroupHeadButton(name, cls) {
+  for (const hd of manageList.querySelectorAll(".mgGroupHead")) {
+    if (sameGroupName(hd.dataset.group, name)) {
+      const b = hd.querySelector("." + cls);
+      // S23: a button disabled by the move can never hold
+      // focus — report it so the caller can fall back to Rename.
+      if (b && !b.disabled) { b.focus(); return true; }
+      return false;
+    }
+  }
+  return false;
+}
+
+// Manage-list filter predicate (v0.18.3): case-insensitive match
+// on the service name, its URL, or its group name. A group-name
+// match shows the whole group — typing a group name means looking
+// for its contents. q arrives trimmed and lowercased; an empty q
+// matches everything.
+function manageFilterMatch(s, q) {
+  if (!q) return true;
+  if (s.name.toLowerCase().includes(q)) return true;
+  if (s.url.toLowerCase().includes(q)) return true;
+  const g = groupOf(s);
+  return !!g && g.toLowerCase().includes(q);
+}
+
 function renderManage() {
   hideGroupMenu();
   el("showNamesToggle").checked = showNames;
   el("iconSizeSel").value = String(iconSize);
+  el("themeSel").value = theme;
   refreshGroupDatalist();
+  // Filter state lives in the input itself (outside the list, so
+  // re-renders after edit/delete keep both the text and the
+  // focus). It is session-only: never stored, cleared when
+  // Settings closes (closePanels).
+  const filterInput = el("manageFilter");
+  const q = filterInput.value.trim().toLowerCase();
+  const filtering = q.length > 0;
+  let shown = 0;
   manageList.innerHTML = "";
   let prevGroup = null;
   services.forEach((s, idx) => {
-    // Group header: the first row of a named group is preceded
-    // by its header, like the sidebar's separators. Empty groups
-    // render after the rows (below).
+    if (!manageFilterMatch(s, q)) return;
+    shown += 1;
+    // Group header: the first VISIBLE row of a named group is
+    // preceded by its header, like the sidebar's separators, so
+    // a filtered-out group never leaves an orphan header. Empty
+    // groups render after the rows (below).
     const g = groupOf(s);
     if (g && g !== prevGroup) {
-      manageList.appendChild(mgGroupHeader(canonicalGroup(g), false));
+      manageList.appendChild(mgGroupHeader(canonicalGroup(g), false, filtering));
     }
     prevGroup = g;
     const row = document.createElement("div");
@@ -2185,13 +3240,14 @@ function renderManage() {
     // ArrowDown swap the service with its neighbour (focus follows
     // the row to its new position).
     const grip = document.createElement("span");
-    grip.className = "mgGrip";
-    grip.title = "Seret untuk mengubah urutan";
+    grip.className = "mgGrip" + (filtering ? " off" : "");
+    grip.title = filtering ? "Urutan hanya bisa diubah tanpa saringan" : "Seret untuk mengubah urutan";
     grip.setAttribute("aria-label", "Ubah urutan " + s.name + " (seret, atau fokus lalu tekan panah atas/bawah)");
-    grip.tabIndex = 0;
+    grip.tabIndex = filtering ? -1 : 0;
     grip.setAttribute("role", "button");
     grip.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.7"/><circle cx="15" cy="6" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="18" r="1.7"/><circle cx="15" cy="18" r="1.7"/></svg>';
     grip.addEventListener("keydown", (e) => {
+      if (filtering) return;
       if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
       e.preventDefault();
       const j = idx + (e.key === "ArrowUp" ? -1 : 1);
@@ -2205,7 +3261,7 @@ function renderManage() {
       if (g2) g2.focus();
     });
     grip.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || mgDrag) return;
+      if (filtering || e.button !== 0 || mgDrag) return;
       e.preventDefault();
       mgDrag = {
         from: idx,
@@ -2339,10 +3395,21 @@ function renderManage() {
     row.append(grip, ic, info, slot, acts);
     manageList.appendChild(row);
   });
+  el("manageFilterCount").textContent = filtering
+    ? shown + " dari " + services.length + " layanan"
+    : "";
+  if (filtering && shown === 0) {
+    const empty = document.createElement("div");
+    empty.className = "mgEmpty";
+    empty.textContent = "Tidak ada layanan yang cocok dengan saringan.";
+    manageList.appendChild(empty);
+  }
   // Empty groups (v0.8.8): dimmed header + dashed drop slot, in
   // the persistent list's order. Dropping a service row on a slot
   // assigns it to that group (see the drag handlers above).
-  for (const name of groups) {
+  // Neither they nor the new-group button are filter results, so
+  // both hide while a filter is active.
+  for (const name of filtering ? [] : groups) {
     if (!groupIsEmpty(name)) continue;
     manageList.appendChild(mgGroupHeader(name, true));
     const slotEl = document.createElement("div");
@@ -2351,12 +3418,14 @@ function renderManage() {
     slotEl.textContent = "Seret layanan ke sini";
     manageList.appendChild(slotEl);
   }
-  const addGroup = document.createElement("button");
-  addGroup.type = "button";
-  addGroup.className = "mgAddGroup";
-  addGroup.textContent = "+ Kelompok baru";
-  addGroup.addEventListener("click", openGroupNamePrompt);
-  manageList.appendChild(addGroup);
+  if (!filtering) {
+    const addGroup = document.createElement("button");
+    addGroup.type = "button";
+    addGroup.className = "mgAddGroup";
+    addGroup.textContent = "+ Kelompok baru";
+    addGroup.addEventListener("click", openGroupNamePrompt);
+    manageList.appendChild(addGroup);
+  }
 }
 
 function askDeleteService(s) {
@@ -2378,14 +3447,45 @@ function askDeleteService(s) {
 // outside click and Escape are intercepted in their global
 // handlers; openPanel / closePanels / renderManage also hide it.
 let groupMenuCtx = null; // { name, anchor }
+// Move availability (v0.17.0): shared by the group menu and the
+// header buttons — one computation, two surfaces. A non-empty
+// group moves among the non-empty groups (empty ones are skipped
+// — they always render after the rows); an empty group moves
+// among the empty groups in the `groups` order.
+function groupMoveState(name) {
+  if (groupIsEmpty(name)) {
+    const empties = groups.filter(g => groupIsEmpty(g));
+    const i = empties.findIndex(g => sameGroupName(g, name));
+    return { canUp: i > 0, canDown: i >= 0 && i < empties.length - 1 };
+  }
+  const filled = orderedGroupNames().filter(g => !groupIsEmpty(g));
+  const i = filled.findIndex(g => sameGroupName(g, name));
+  return { canUp: i > 0, canDown: i >= 0 && i < filled.length - 1 };
+}
+// Pure state for the group menu (S14, v0.17.2): which actions
+// are available for this group. openGroupMenu paints from it.
+function groupMenuStates(name) {
+  const { canUp, canDown } = groupMoveState(name);
+  return { canDelete: groupIsEmpty(name), canUp, canDown };
+}
+
 function openGroupMenu(name, anchor) {
   hideGroupMenu();
-  const empty = groupIsEmpty(name);
+  const states = groupMenuStates(name);
   groupMenuCtx = { name, anchor };
   el("groupMenuTitle").textContent = "Kelompok " + name;
   const del = el("groupMenuDelete");
-  del.setAttribute("aria-disabled", empty ? "false" : "true");
-  del.title = empty ? "" : "Hanya kelompok kosong yang bisa dihapus";
+  // S14: real `disabled`, like the header buttons — a
+  // keyboard user can no longer focus and press an item
+  // that does nothing.
+  del.disabled = !states.canDelete;
+  del.title = states.canDelete ? "" : "Hanya kelompok kosong yang bisa dihapus";
+  const up = el("groupMenuMoveUp");
+  const down = el("groupMenuMoveDown");
+  up.disabled = !states.canUp;
+  up.title = states.canUp ? "" : "Kelompok ini sudah paling atas";
+  down.disabled = !states.canDown;
+  down.title = states.canDown ? "" : "Kelompok ini sudah paling bawah";
   groupMenu.hidden = false;
   // Anchor under the header row, clamped inside the window; open
   // upward when the space below is not enough.
@@ -2398,8 +3498,9 @@ function openGroupMenu(name, anchor) {
   // The popover grows from the header (same rule as the bell menu).
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - left, 208));
   groupMenu.style.transformOrigin = originX + "px " + (upward ? "100%" : "0px");
-  if (empty) del.focus();
-  else groupMenu.focus();
+  // R33: Rename is always the first action, in a full group
+  // and in an empty one alike — focus it unconditionally.
+  el("groupMenuRename").focus();
 }
 function hideGroupMenu() {
   if (groupMenu.hidden) { groupMenuCtx = null; return; }
@@ -2410,32 +3511,169 @@ function hideGroupMenu() {
 }
 el("groupMenuDelete").addEventListener("click", () => {
   if (!groupMenuCtx) return;
-  if (el("groupMenuDelete").getAttribute("aria-disabled") === "true") return;
+  if (el("groupMenuDelete").disabled) return;
   const name = groupMenuCtx.name;
   hideGroupMenu();
-  // Deleting an empty group only drops its name from the list —
-  // no service references it, so nothing else changes.
-  groups = groups.filter(g => !sameGroupName(g, name));
-  saveGroups();
+  // S15 (v0.17.2): deleting a group asks first, like deleting
+  // a service — even an empty group, because the action cannot
+  // be undone and used to happen without a trace.
+  openConfirm({
+    title: "Hapus kelompok",
+    body: "Hapus kelompok \"" + name + "\"? Kelompok ini kosong, jadi tidak ada layanan yang berubah.",
+    okLabel: "Hapus",
+    fromManage: true,
+    onOk: async () => {
+      // Deleting an empty group only drops its name from the list —
+      // no service references it, so nothing else changes.
+      groups = groups.filter(g => !sameGroupName(g, name));
+      saveGroups();
+      renderManage();
+      showToast("Kelompok \"" + name + "\" dihapus.");
+    },
+  });
+});
+
+// Move a whole group (v0.17.0): a non-empty group moves as one
+// contiguous block of services, past the nearest non-empty
+// group; an empty group swaps its place with the nearest empty
+// neighbour in the `groups` order. Services that were split
+// into two blocks gather into one block at the destination.
+// A live service's webview is not moved — only its order
+// changes, like dragging a single service today.
+function moveGroup(name, dir) {
+  if (groupIsEmpty(name)) {
+    const idx = groups.findIndex(g => sameGroupName(g, name));
+    if (idx < 0) return;
+    // Nearest EMPTY neighbour in the list order — a non-empty
+    // neighbour does not count, empty groups always render
+    // after the rows.
+    let k = idx + dir;
+    while (k >= 0 && k < groups.length && !groupIsEmpty(groups[k])) k += dir;
+    if (k < 0 || k >= groups.length) return;
+    const [it] = groups.splice(idx, 1);
+    groups.splice(k, 0, it);
+    saveGroups();
+  } else {
+    const filled = orderedGroupNames().filter(g => !groupIsEmpty(g));
+    const i = filled.findIndex(g => sameGroupName(g, name));
+    const ni = i + dir;
+    if (i < 0 || ni < 0 || ni >= filled.length) return;
+    const neighbour = filled[ni];
+    const block = services.filter(s => sameGroupName(groupOf(s), name));
+    services = services.filter(s => !sameGroupName(groupOf(s), name));
+    if (dir < 0) {
+      // Insert before the neighbour's first service.
+      const at = services.findIndex(s => sameGroupName(groupOf(s), neighbour));
+      services.splice(at < 0 ? 0 : at, 0, ...block);
+    } else {
+      // Insert after the neighbour's last service.
+      let at = -1;
+      services.forEach((s, idx) => { if (sameGroupName(groupOf(s), neighbour)) at = idx; });
+      services.splice(at + 1, 0, ...block);
+    }
+    store.save(services);
+    // S3 (v0.17.2): the move above reorders services, but the
+    // `groups` list kept the old position — the group fell back
+    // to it the moment it became empty. Sync the list to the
+    // new order (empty groups keep their relative order, since
+    // orderedGroupNames appends them in `groups` order).
+    groups = orderedGroupNames();
+    saveGroups();
+  }
+  render();
   renderManage();
+  showToast("Kelompok \"" + name + "\" dipindahkan.");
+}
+el("groupMenuMoveUp").addEventListener("click", () => {
+  if (!groupMenuCtx) return;
+  if (el("groupMenuMoveUp").disabled) return;
+  const name = groupMenuCtx.name;
+  hideGroupMenu();
+  moveGroup(name, -1);
+});
+el("groupMenuMoveDown").addEventListener("click", () => {
+  if (!groupMenuCtx) return;
+  if (el("groupMenuMoveDown").disabled) return;
+  const name = groupMenuCtx.name;
+  hideGroupMenu();
+  moveGroup(name, 1);
+});
+el("groupMenuRename").addEventListener("click", async () => {
+  if (!groupMenuCtx) return;
+  const name = groupMenuCtx.name;
+  hideGroupMenu();
+  await openGroupNamePrompt(name);
 });
 
 // New-group prompt: a small centred modal in the panel system.
 // Saving returns to Kelola, where the group appears at once as a
 // dimmed header + drop slot; cancelling returns there too.
-async function openGroupNamePrompt() {
-  el("groupNameInput").value = "";
+// Rename mode (v0.17.0): the input is prefilled with the old
+// name (text selected, so typing replaces it at once) and the
+// panel title changes; saving renames in place instead.
+let groupNameMode = null; // { rename: string } | null
+async function openGroupNamePrompt(renameOf) {
+  groupNameMode = renameOf ? { rename: renameOf } : null;
+  el("groupNameInput").value = renameOf ? canonicalGroup(renameOf) : "";
   el("groupNameErr").hidden = true;
+  const title = groupNamePanel.querySelector("h2");
+  if (title) title.textContent = renameOf ? "Ganti nama kelompok" : "Kelompok baru";
   await openPanel(groupNamePanel);
   el("groupNameInput").focus();
+  if (renameOf) el("groupNameInput").select();
+}
+// R34: the group-name prompt is a draft like the edit panel —
+// a name already typed is not thrown away silently.
+function groupNameIsDirty() {
+  const value = el("groupNameInput").value.trim();
+  if (groupNameMode && groupNameMode.rename) {
+    return value !== "" && normalizeGroupName(value) !== canonicalGroup(groupNameMode.rename);
+  }
+  return value !== "";
+}
+function askDiscardGroupName() {
+  openConfirm({
+    title: "Buang nama kelompok?",
+    body: "Nama kelompok yang sudah diketik akan hilang.",
+    okLabel: "Buang",
+    onOk: async () => { groupNameMode = null; closePanels(); await openManage(); },
+    returnTo: groupNamePanel,
+  });
 }
 function saveGroupName() {
-  const name = el("groupNameInput").value.trim();
+  const name = normalizeGroupName(el("groupNameInput").value);
   const err = el("groupNameErr");
   if (!name) {
     err.textContent = "Nama kelompok wajib diisi.";
     err.hidden = false;
     el("groupNameInput").focus();
+    return;
+  }
+  if (groupNameMode) {
+    // Rename: the old name itself is not a duplicate; any other
+    // group with this name is. A case-only change ("kerja" typed
+    // as "KERJA") normalises to the same name and saves cleanly.
+    const old = groupNameMode.rename;
+    if (groups.some(g => !sameGroupName(g, old) && sameGroupName(g, name))) {
+      err.textContent = "Kelompok \"" + name + "\" sudah ada. Pakai nama lain.";
+      err.hidden = false;
+      el("groupNameInput").focus();
+      return;
+    }
+    // Rename in place: the group's position in the list does
+    // not change, and every service using the old name follows.
+    const i = groups.findIndex(g => sameGroupName(g, old));
+    if (i >= 0) groups[i] = name; else groups.push(name);
+    let servicesChanged = false;
+    for (const s of services) {
+      if (sameGroupName(groupOf(s), old)) { s.group = name; servicesChanged = true; }
+    }
+    groupNameMode = null;
+    saveGroups();
+    if (servicesChanged) store.save(services);
+    // S15 (v0.17.2): group actions say what happened.
+    showToast("Kelompok diganti namanya menjadi \"" + name + "\".");
+    openManage();
     return;
   }
   if (groups.some(g => sameGroupName(g, name))) {
@@ -2446,11 +3684,17 @@ function saveGroupName() {
   }
   groups.push(name);
   saveGroups();
+  showToast("Kelompok \"" + name + "\" dibuat.");
   openManage();
 }
 el("groupNameSave").addEventListener("click", saveGroupName);
-el("groupNameCancel").addEventListener("click", async () => { await openManage(); });
-el("groupNameInput").addEventListener("input", () => { el("groupNameErr").hidden = true; });
+el("groupNameCancel").addEventListener("click", async () => {
+  // R34: Batal with a typed name asks first, like the edit panel.
+  if (groupNameIsDirty()) { askDiscardGroupName(); return; }
+  groupNameMode = null;
+  await openManage();
+});
+el("groupNameInput").addEventListener("input", () => { upperGroupInput(el("groupNameInput")); el("groupNameErr").hidden = true; });
 el("groupNameInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); saveGroupName(); }
 });
@@ -2465,7 +3709,11 @@ const linkBar = el("linkBar");
 let linkPopupOpen = false;
 let currentLink = "";
 window.__TAURI__.event.listen("link-clicked", async (e) => {
-  const url = String(e.payload || "");
+  // Payload is [sourceId, url] since v0.18.2 (a plain string stays
+  // readable for anything still emitting the old shape).
+  const pair = Array.isArray(e.payload) ? e.payload : [null, e.payload];
+  const source = typeof pair[0] === "string" && pair[0] ? pair[0] : null;
+  const url = String(pair[1] || "");
   if (!url) return;
   currentLink = url;
   el("linkUrlText").textContent = url;
@@ -2473,13 +3721,15 @@ window.__TAURI__.event.listen("link-clicked", async (e) => {
   el("linkCopy").textContent = "Salin link";
   linkBar.hidden = false;
   linkPopupOpen = true;
-  try { await invoke("open_link_popup", { url }); }
+  paintLoadBars();
+  try { await invoke("open_link_popup", { url, source }); }
   catch { /* popup failed to open; the bar still offers copy / external */ }
 });
 async function closeLinkPopup() {
   if (!linkPopupOpen) return;
   linkPopupOpen = false;
   linkBar.hidden = true;
+  paintLoadBars();
   await invoke("close_link_popup");
 }
 el("linkClose").addEventListener("click", closeLinkPopup);
@@ -2527,7 +3777,8 @@ function showToast(text, title) {
 // Downloads drawer (v0.14.0): the old centred .picker
 // history panel became a right-side .drawer on the
 // notification drawer's machinery (push in single mode,
-// overlay in split, outside clicks close it the same way),
+// both panes shrink in split since v0.19.0, outside clicks
+// close it the same way),
 // and the rows are live now. Rust's download observer
 // (attach_download_observer) subscribes to each WebView2
 // DownloadOperation and streams "download-progress" —
@@ -2549,6 +3800,15 @@ let downloads = [];
 try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
 let activeDownloads = 0;
 let installerPath = ""; // set when an update installer finishes downloading
+// Paths downloaded in THIS session only (T8): the history
+// drawer also shows entries from previous sessions and from
+// imports, but only a path the app itself saved in this run
+// may be opened or installed from here — an imported entry
+// can otherwise point at any local file. Populated by the
+// download-finished / download-progress handlers below.
+// (Deliberately in-memory: it must not survive a restart,
+// or an imported fake would survive with it.)
+const sessionDownloadPaths = new Set();
 
 // Live downloads by observer id, newest last. A row lives
 // here while it can still change: downloading, paused, or
@@ -2587,7 +3847,7 @@ function markDlSeen() {
 }
 
 function saveDownloads() {
-  localStorage.setItem("sodium.downloads", JSON.stringify(downloads.slice(0, 50)));
+  storageSet("sodium.downloads", JSON.stringify(downloads.slice(0, 50)));
   scheduleConfigSave();
 }
 
@@ -2668,6 +3928,28 @@ window.__TAURI__.event.listen("download-started", (e) => {
   pill.hidden = false;
 });
 
+// A service evicted while it was the active service (or the
+// split companion) leaves a blank pane unless the UI clears
+// its own pointers too (T7): Rust cleared its slots and says
+// so here. Mirrors the active-clearing in setServiceDisabled.
+window.__TAURI__.event.listen("service-evicted", async (e) => {
+  const id = String(e.payload || "");
+  if (!id) return;
+  navState.delete(id);
+  loadState.delete(id);
+  if (companionId === id) await clearCompanion();
+  if (activeId === id) {
+    if (splitOn) await exitSplit();
+    activeId = null;
+    if (localStorage.getItem("sodium.lastActive") === id) localStorage.removeItem("sodium.lastActive");
+    scheduleConfigSave();
+    el("activeName").textContent = "Sodium";
+    el("welcome").style.display = "";
+    showZoom();
+  }
+  render();
+});
+
 window.__TAURI__.event.listen("download-finished", (e) => {
   const [path, sourceId, success] = e.payload || [];
   activeDownloads = Math.max(0, activeDownloads - 1);
@@ -2679,7 +3961,12 @@ window.__TAURI__.event.listen("download-finished", (e) => {
       status: "completed", size: dlFinalSize.get(String(path)) ?? null,
     });
     saveDownloads();
-    if (sourceId === "sodium-update") { installerPath = String(path); refreshUpdateButtons(); }
+    // This path really came from the app's own download flow
+    // in this session (T8): it may be opened or installed
+    // from the history drawer. Imported or older entries are
+    // never added here.
+    sessionDownloadPaths.add(String(path));
+    if (sourceId === "sodium-update") { installerPath = String(path); refreshUpdateButtons(); verifyInstaller(); }
     showToast("Tersimpan: " + path, path);
     // A running row for this path is done either way; the
     // observer's own "completed" may land a beat later and
@@ -2727,6 +4014,10 @@ window.__TAURI__.event.listen("download-progress", (e) => {
         size: null, reason: p.reason || "",
       });
       saveDownloads();
+      // A real download attempt in this session, even though
+      // it ended early: its (partial) file may still be
+      // opened from the row, like before (T8).
+      if (p.path || prev.path) sessionDownloadPaths.add(String(p.path || prev.path));
     }
   } else {
     runningDownloads.set(p.id, {
@@ -2870,12 +4161,12 @@ function renderDownloads() {
       const fill = document.createElement("div");
       fill.className = "dlBarFill";
       if (r.status === "downloading" && r.total > 0) {
-        fill.style.width = Math.max(0, Math.min(100, (r.received / r.total) * 100)) + "%";
+        fill.style.transform = "scaleX(" + Math.max(0, Math.min(100, (r.received / r.total) * 100)) / 100 + ")";
       } else if (r.status === "downloading") {
         fill.classList.add("indet");
       } else {
         // Paused / interrupted: the bar freezes where it was.
-        fill.style.width = r.total > 0 ? Math.max(0, Math.min(100, (r.received / r.total) * 100)) + "%" : "0%";
+        fill.style.transform = "scaleX(" + (r.total > 0 ? Math.max(0, Math.min(100, (r.received / r.total) * 100)) / 100 : 0) + ")";
       }
       bar.appendChild(fill);
       const acts = document.createElement("div");
@@ -2934,7 +4225,13 @@ function renderDownloads() {
       name.title = "Buka file";
       name.setAttribute("role", "button");
       name.tabIndex = 0;
-      const openIt = () => invoke("open_file", { path: d.path }).catch(() => {});
+      const openIt = () => {
+        // T8: only a file this session actually downloaded may
+        // be opened from here. Older or imported history rows
+        // can point anywhere on disk; open those from Explorer.
+        if (!sessionDownloadPaths.has(d.path)) { showToast("File ini tidak diunduh di sesi ini — buka lewat File Explorer."); return; }
+        invoke("open_file", { path: d.path }).catch(() => {});
+      };
       name.addEventListener("click", openIt);
       name.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openIt(); }
@@ -2956,15 +4253,23 @@ function renderDownloads() {
     const acts = document.createElement("div");
     acts.className = "dlActs";
     if ((status === "completed" && !missing) || (status === "failed" && d.path && !missing)) {
-      acts.appendChild(dlIconBtn("copy", "", "Salin file (tinggal Ctrl+V di WhatsApp)", async () => {
-        try {
-          await invoke("copy_file_to_clipboard", { path: d.path });
-          showToast("File disalin — tekan Ctrl+V di WhatsApp untuk mengirim.");
-        } catch (err) {
-          showToast(typeof err === "string" ? err : "Gagal menyalin file.");
-        }
+        acts.appendChild(dlIconBtn("copy", "", "Salin file (tinggal Ctrl+V di WhatsApp)", async () => {
+          // Same session gate as open/reveal: an imported download
+          // history must not point copy at an arbitrary local file.
+          if (!sessionDownloadPaths.has(d.path)) { showToast("File ini tidak diunduh di sesi ini — buka lewat File Explorer."); return; }
+          try {
+            await invoke("copy_file_to_clipboard", { path: d.path });
+            showToast("File disalin — tekan Ctrl+V di WhatsApp untuk mengirim.");
+          } catch (err) {
+            showToast(typeof err === "string" ? err : "Gagal menyalin file.");
+          }
+        }));
+      acts.appendChild(dlIconBtn("folder", "", "Buka folder", () => {
+        // S31: same session gate as open_file — only a file this
+        // session actually downloaded may have its folder revealed.
+        if (!sessionDownloadPaths.has(d.path)) { showToast("File ini tidak diunduh di sesi ini — buka lewat File Explorer."); return; }
+        invoke("reveal_file", { path: d.path }).catch(() => {});
       }));
-      acts.appendChild(dlIconBtn("folder", "", "Buka folder", () => invoke("reveal_file", { path: d.path }).catch(() => {})));
     }
     acts.appendChild(dlIconBtn("trash", "danger", "Hapus", () => {
       downloads = downloads.filter(x => x !== d);
@@ -2986,18 +4291,30 @@ function openDownloads() {
   renderDownloads();
   refreshDlExistence();
   reconcileRunningDownloads();
-  openPanel(dlPanel);
+  // Downloads stay temporary (v0.19.0): over a pinned
+  // notification panel they swap the drawer content at the
+  // same width, and any outside press swaps back.
+  showDrawer(inboxPinnedPref && drawerState !== "closed" ? "downloadsOverPin" : "downloads",
+    { focus: true });
 }
 el("dlBtn").addEventListener("click", () => {
-  if (!dlPanel.hidden) { closePanels(); return; }
+  if (drawerState === "downloads") { closeDrawer(); return; }
+  if (drawerState === "downloadsOverPin") { showDrawer("inboxPinned", { noAnim: true }); return; }
   openDownloads();
 });
-el("dlClose").addEventListener("click", closePanels);
+el("dlClose").addEventListener("click", () => {
+  if (drawerState === "downloadsOverPin") showDrawer("inboxPinned", { noAnim: true });
+  else closeDrawer();
+});
 el("dlMenuBtn").addEventListener("click", () => {
   const show = dlMenu.hidden;
   if (show) {
     dlMenu.hidden = false;
     el("dlMenuBtn").setAttribute("aria-expanded", "true");
+    // S20: the arrow-key handler only works on a focused menu —
+    // put focus on its first item when it opens.
+    const first = dlMenu.querySelector(".popItem:not([disabled])");
+    if (first) first.focus();
   } else {
     hideDlMenu();
   }
@@ -3030,17 +4347,16 @@ el("dlClearDone").addEventListener("click", () => {
 // toasts are unaffected either way).
 //
 // v0.11.1 shape (the approved research package): the drawer
-// PUSHES the active service in single mode and overlays the
-// right pane in split mode — Rust owns that geometry through
-// Rust owns that geometry through set_drawer_open, driven from the shared panel machinery
-// (openPanel / closePanels) so every open/close path restores
-// the service rect. Unread entries keep a per-item dot for
+// PUSHES the active service aside, in split mode both panes
+// shrink beside it (v0.19.0) — Rust owns that
+// geometry through set_drawer_open, driven from the drawer
+// state machine so every transition restores the service
+// rect. Unread entries keep a per-item dot for
 // the whole open session: the set is snapshotted BEFORE the
 // watermark moves (inboxUnreadSnapshot), so the badge can
 // clear immediately while the dots stay until the next open.
 let inboxItems = [];
 let inboxSeenAt = parseInt(localStorage.getItem("sodium.notifSeenAt") || "0", 10) || 0;
-let drawerOpen = false;
 let inboxUnreadSnapshot = new Set();
 
 function hideInboxMenu() {
@@ -3196,24 +4512,57 @@ async function openInbox() {
   // is open are never in the snapshot, so they get no dot.
   inboxUnreadSnapshot = new Set(inboxItems.filter(x => x.at_ms > inboxSeenAt));
   renderInbox();
-  await openPanel(inboxPanel);
+  await showDrawer(inboxPinnedPref ? "inboxPinned" : "inbox", { focus: true });
   // Opening the drawer reads everything in it: the watermark
-  // moves to the newest entry and the badge clears.
-  if (inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
+  // moves to the newest entry and the badge clears. A pin
+  // suspended by a narrow window shows nothing, so it reads
+  // nothing either (v0.19.0) — the badge stays honest until
+  // the panel is actually on screen.
+  if (drawerVisible() && inboxItems.length) inboxSeenAt = Math.max(inboxSeenAt, inboxItems[0].at_ms);
   saveInboxSeenAt();
   renderInboxBadge(false);
 }
 
 el("inboxBtn").addEventListener("click", () => {
-  if (!inboxPanel.hidden) { closePanels(); return; }
+  // While pinned, the opener button releases the pin and
+  // closes the panel (v0.19.0) — the agreed way out, next to
+  // the X button. A temporary drawer just toggles.
+  if (drawerState === "inboxPinned" || drawerState === "downloadsOverPin") {
+    inboxPinnedPref = false;
+    saveInboxPinnedPref();
+    closeDrawer();
+    return;
+  }
+  if (drawerState === "inbox") { closeDrawer(); return; }
   openInbox();
 });
-el("inboxClose").addEventListener("click", closePanels);
+el("inboxClose").addEventListener("click", () => {
+  if (inboxPinnedPref) { inboxPinnedPref = false; saveInboxPinnedPref(); }
+  closeDrawer();
+});
+// The pin button itself only toggles the preference: pinning
+// keeps the panel where it is; unpinning leaves it open as a
+// temporary drawer that the next outside press dismisses.
+el("inboxPinBtn").addEventListener("click", async () => {
+  inboxPinnedPref = !inboxPinnedPref;
+  saveInboxPinnedPref();
+  if (inboxPinnedPref) {
+    await showDrawer("inboxPinned", { noAnim: true });
+  } else if (drawerState === "inboxPinned") {
+    await showDrawer("inbox", { noAnim: true });
+  } else {
+    paintDrawer();
+  }
+});
 el("inboxMenuBtn").addEventListener("click", () => {
   const show = inboxMenu.hidden;
   if (show) {
     inboxMenu.hidden = false;
     el("inboxMenuBtn").setAttribute("aria-expanded", "true");
+    // S20: the arrow-key handler only works on a focused menu —
+    // put focus on its first item when it opens.
+    const first = inboxMenu.querySelector(".popItem:not([disabled])");
+    if (first) first.focus();
   } else {
     hideInboxMenu();
   }
@@ -3262,31 +4611,321 @@ window.__TAURI__.event.listen("notif-added", (e) => {
   renderInboxBadge(true);
 });
 
-// A pointerdown on a service page while a drawer is open
-// (v0.12.2; any drawer since v0.14.0): the bridge reports
-// the press, Rust gates it on the drawer flag (the page
-// itself never learns the drawer state) and forwards it
-// here. Closing goes through closePanels — the same path
-// as the drawer's X button and Escape — so the service
-// rect the drawer pushed is restored by
-// set_drawer_open(false) exactly as usual.
+// A pointerdown on a service page while the drawer strip is
+// taken (v0.12.2; any drawer since v0.14.0): the bridge
+// reports the press, Rust gates it on the drawer flag (the
+// page itself never learns the drawer state) and forwards it
+// here. It is an outside press (v0.19.0): downloads over the
+// pin fall back to the pinned notifications, a temporary
+// drawer closes, and the pinned panel itself ignores it.
 window.__TAURI__.event.listen("page-pointer", () => {
-  if (drawerOpen) closePanels();
+  drawerOutsidePress();
 });
 
 invoke("notifications_list").then((list) => {
   inboxItems = Array.isArray(list) ? list : [];
   renderInboxBadge(false);
+  // A pinned panel may already be up before the list lands.
+  if (!inboxPanel.hidden) inboxBecameVisible();
 }).catch(() => {});
-// A fresh UI always starts with the drawers closed: reset
+// A fresh UI always starts with the drawer strip free: reset
 // the Rust flag so a UI reload mid-drawer cannot strand the
-// active service in its shrunken rect (v0.11.1).
+// active service in its shrunken rect (v0.11.1). A pinned
+// panel reopens from the preference once boot restore
+// finishes (applyInboxPinnedPref), not from here.
 invoke("set_drawer_open", { open: false }).catch(() => {});
 el("reloadBtn").addEventListener("click", () => { invoke("reload_service").catch(() => {}); });
 
+// Back / forward / copy-address (v0.18.3). The buttons paint
+// only from the active service's navState entry — Rust's
+// HistoryChanged/SourceChanged watchers are the source of truth,
+// so a disabled button is honestly disabled, never a guess.
+// While the link popup is open all three disable: they would
+// otherwise aim at the service behind the popup, and the popup
+// bar already has its own copy-link.
+function paintNavButtons() {
+  const popupOpen = !el("linkBar").hidden;
+  const st = activeId ? navState.get(activeId) : null;
+  el("backBtn").disabled = popupOpen || !st || !st.back;
+  el("fwdBtn").disabled = popupOpen || !st || !st.fwd;
+  el("copyUrlBtn").disabled = popupOpen || !activeId;
+}
+el("backBtn").addEventListener("click", () => { invoke("service_go_back").catch(() => {}); });
+el("fwdBtn").addEventListener("click", () => { invoke("service_go_forward").catch(() => {}); });
+el("copyUrlBtn").addEventListener("click", async () => {
+  if (!activeId) return;
+  const st = navState.get(activeId);
+  let url = st && st.url ? st.url : "";
+  if (!url) {
+    // No watcher report yet (fresh webview): ask Rust for the
+    // webview's current URL instead of copying a stale guess.
+    try { url = (await invoke("service_current_url", { id: activeId })) || ""; } catch { url = ""; }
+  }
+  if (!url) { showToast("Alamat belum tersedia."); return; }
+  try { await navigator.clipboard.writeText(url); }
+  catch {
+    const ta = document.createElement("textarea");
+    ta.value = url;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch { /* clipboard unavailable */ }
+    ta.remove();
+  }
+  showToast("Alamat tersalin.");
+});
+window.__TAURI__.event.listen("nav-state", (e) => {
+  const [id, back, fwd, url] = e.payload || [];
+  if (!id) return;
+  navState.set(id, { back: !!back, fwd: !!fwd, url: String(url || "") });
+  if (id === activeId) paintNavButtons();
+});
+
+// Loading bars (v0.19.1): one 3px accent segment per visible
+// pane, on the bottom edge of the chrome that owns the pane
+// (topbar for the main pane, companion header for split,
+// link bar for the popup) because HTML cannot float over a
+// native service webview. Stage targets map to real
+// WebView2 events (NavigationStarting / ContentLoading /
+// DOMContentLoaded / NavigationCompleted); the fill creeps
+// slowly toward each stage ceiling and never goes backward
+// inside one navigation. No percentage is ever shown.
+function loadVisualFor(id) {
+  let v = loadVisual.get(id);
+  if (!v) {
+    v = { shownAt: 0, scale: 0, timers: [], finishing: false, navKey: "" };
+    loadVisual.set(id, v);
+  }
+  return v;
+}
+function clearLoadTimers(v) {
+  for (const t of v.timers) clearTimeout(t);
+  v.timers = [];
+}
+function loadNavKey(st) {
+  return st ? String(st.incarnation) + ":" + String(st.startedMs) + ":" +
+    (st.navigationId == null ? "" : String(st.navigationId)) : "";
+}
+function paintLoadSegment(seg, id, left, width, visible) {
+  const fill = seg.firstElementChild;
+  const st = id ? loadState.get(id) : null;
+  const v = id ? loadVisualFor(id) : null;
+  const now = Date.now();
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const active = !!(st && (st.phase === "starting" || st.phase === "content" || st.phase === "dom"));
+  const terminal = !!(st && (st.phase === "done" || st.phase === "failed"));
+  if (!visible || !id || !st || (!active && !terminal) || width <= 0) {
+    seg.hidden = true;
+    seg.classList.remove("waiting", "fading", "creeping");
+    return;
+  }
+  seg.style.left = left + "px";
+  seg.style.width = width + "px";
+  const key = loadNavKey(st);
+  if (v.navKey !== key && active) {
+    // A new navigation: reset the visual, but only once the
+    // anti-flicker delay below decides it is worth showing.
+    clearLoadTimers(v);
+    v.navKey = key;
+    v.shownAt = 0;
+    v.scale = 0;
+    v.finishing = false;
+  }
+  if (active) {
+    const elapsed = now - st.startedMs;
+    if (!v.shownAt && elapsed < LOAD_SHOW_DELAY_MS) {
+      seg.hidden = true;
+      if (!v.timers.length) {
+        v.timers.push(setTimeout(paintLoadBars, LOAD_SHOW_DELAY_MS - elapsed + 5));
+      }
+      return;
+    }
+    if (!v.shownAt) v.shownAt = now;
+    seg.hidden = false;
+    seg.classList.remove("fading");
+    seg.classList.toggle("waiting", !reduced && elapsed >= LOAD_PULSE_AFTER_MS);
+    if (!reduced && elapsed < LOAD_PULSE_AFTER_MS && !v.timers.length) {
+      v.timers.push(setTimeout(paintLoadBars, LOAD_PULSE_AFTER_MS - elapsed + 5));
+    }
+    const target = Math.max(v.scale, loadStageTarget(st.phase));
+    v.scale = target;
+    if (reduced) {
+      seg.classList.remove("creeping");
+      fill.style.transform = "scaleX(" + target + ")";
+    } else {
+      // Jump to the stage target first, then creep toward
+      // the stage ceiling over 2.5s on the next frame.
+      seg.classList.remove("creeping");
+      fill.style.transform = "scaleX(" + target + ")";
+      const ceiling = Math.max(target, loadStageCeiling(st.phase));
+      requestAnimationFrame(() => {
+        if (loadNavKey(loadState.get(id)) !== key) return;
+        seg.classList.add("creeping");
+        fill.style.transform = "scaleX(" + ceiling + ")";
+        v.scale = ceiling;
+      });
+    }
+    return;
+  }
+  // Terminal (done or failed; the colour stays accent either
+  // way): fill to full, hold the minimum, then fade. A
+  // navigation that finished inside the anti-flicker delay
+  // never appears at all.
+  if (!v.shownAt) { seg.hidden = true; return; }
+  if (v.finishing) return;
+  v.finishing = true;
+  seg.hidden = false;
+  seg.classList.remove("waiting", "creeping");
+  fill.style.transform = "scaleX(1)";
+  v.scale = 1;
+  const hold = Math.max(0, LOAD_MIN_HOLD_MS - (now - v.shownAt));
+  const fullMs = reduced ? 0 : 160;
+  v.timers.push(setTimeout(() => {
+    seg.classList.add("fading");
+    v.timers.push(setTimeout(() => {
+      seg.hidden = true;
+      seg.classList.remove("fading");
+      v.shownAt = 0;
+      v.scale = 0;
+      v.finishing = false;
+      v.navKey = "";
+      fill.style.transform = "scaleX(0)";
+    }, reduced ? 0 : 120));
+  }, hold + fullMs));
+}
+function paintLoadBars() {
+  const modalOpen = allPanels.some(p => !p.hidden);
+  const popupOpen = !el("linkBar").hidden;
+  const blocked = modalOpen || appLocked;
+  const contentW = Math.max(0, window.innerWidth - 76 - drawerWidthPx());
+  let mainW = contentW;
+  let compLeft = 0;
+  let compW = 0;
+  if (splitOn && splitGateOk) {
+    mainW = splitMainW();
+    compLeft = 76 + mainW + SPLIT_DIVIDER_W;
+    compW = Math.max(0, contentW - mainW - SPLIT_DIVIDER_W);
+  }
+  paintLoadSegment(el("loadBarMain"), activeId, 76, mainW,
+    !blocked && !popupOpen && !!activeId && !crashedServices.has(activeId));
+  paintLoadSegment(el("loadBarCompanion"), companionId, compLeft, compW,
+    !blocked && !popupOpen && splitOn && splitGateOk && !!companionId &&
+    !splitPicking && !crashedServices.has(companionId));
+  const popupW = Math.max(0, window.innerWidth - 100 - 24 - drawerWidthPx());
+  paintLoadSegment(el("loadBarPopup"), "link-popup", 100, popupW,
+    !blocked && popupOpen);
+}
+window.__TAURI__.event.listen("load-state", (e) => {
+  const p = e.payload || {};
+  const id = String(p.id || "");
+  if (!id) return;
+  if (p.phase === "idle") {
+    loadState.delete(id);
+    const v = loadVisual.get(id);
+    if (v) { clearLoadTimers(v); loadVisual.delete(id); }
+  } else {
+    loadState.set(id, {
+      phase: String(p.phase || "idle"),
+      navigationId: p.navigation_id == null ? null : p.navigation_id,
+      startedMs: Number(p.started_ms || Date.now()),
+      incarnation: p.incarnation || 0,
+    });
+  }
+  paintLoadBars();
+});
+
+// Crash recovery panel (v0.18.3). Rust parks the crashed native
+// webview, so this HTML panel is what the user sees in its pane:
+// the full content area for the active service, the right pane
+// (below the companion strip) for a crashed split companion. A
+// background crash never interrupts: it only gets the rail
+// marker until the service is opened.
+let crashPanelId = null;
+let crashPanelRole = "";
+function paintCrashPanel() {
+  const panel = el("crashPanel");
+  let id = null;
+  let role = "";
+  if (activeId && crashedServices.has(activeId)) { id = activeId; role = "active"; }
+  else if (splitOn && splitGateOk && companionId && crashedServices.has(companionId)) { id = companionId; role = "companion"; }
+  crashPanelId = id;
+  crashPanelRole = role;
+  if (!id) { panel.hidden = true; return; }
+  const svc = services.find(s => s.id === id);
+  const name = svc ? svc.name : "Layanan ini";
+  const kind = crashedServices.get(id);
+  el("crashTitle").textContent = kind === "unresponsive" ? "Layanan tidak merespons" : "Layanan berhenti";
+  el("crashText").textContent = kind === "unresponsive"
+    ? name + " tidak merespons. Tunggu sebentar, atau muat ulang layanan. Sesi login tetap tersimpan."
+    : name + " berhenti tiba-tiba dan pemulihan otomatisnya tidak berhasil. Sesi login tetap tersimpan, muat ulang untuk melanjutkan.";
+  el("crashWait").hidden = kind !== "unresponsive";
+  // Geometry mirrors layout_services in Rust: content starts
+  // after the 76px rail and 44px topbar; an occupied drawer
+  // strip pushes the single-mode service (and this panel) by
+  // its width, and in split mode both panes share what the
+  // drawer leaves (v0.19.0) at splitRatio with a 6px divider.
+  const W = window.innerWidth, H = window.innerHeight;
+  let left = 76, top = 44, width = W - 76, height = H - 44;
+  if (splitOn && splitGateOk) {
+    const avail = width - drawerWidthPx() - 6;
+    let mainW = avail * splitRatio;
+    mainW = Math.max(400, Math.min(avail - 400, mainW));
+    if (role === "companion") { left = 76 + mainW + 6; width = avail - mainW; top = 44 + 32; height = H - 44 - 32; }
+    else width = mainW;
+  } else {
+    width -= drawerWidthPx();
+  }
+  panel.style.left = left + "px";
+  panel.style.top = top + "px";
+  panel.style.width = Math.max(0, width) + "px";
+  panel.style.height = Math.max(0, height) + "px";
+  panel.style.right = "auto";
+  panel.style.bottom = "auto";
+  panel.hidden = false;
+}
+el("crashReload").addEventListener("click", () => {
+  const id = crashPanelId;
+  if (!id) return;
+  const role = crashPanelRole;
+  // Optimistic: the panel and marker go now; if the reload
+  // crashes again, Rust re-marks and the panel returns.
+  crashedServices.delete(id);
+  render();
+  invoke("reload_service_id", { id, role }).catch(() => {});
+});
+el("crashWait").addEventListener("click", () => {
+  const id = crashPanelId;
+  if (!id) return;
+  crashedServices.delete(id);
+  render();
+  invoke("service_wait_recovery", { id }).catch(() => {});
+});
+window.addEventListener("resize", () => { paintCrashPanel(); paintLoadBars(); });
+// Pin suspension at narrow widths (v0.19.0): crossing 1100px
+// either way repaints the drawer and re-syncs the strip, so
+// the panel hides when the window gets narrow and returns by
+// itself when there is room again. The preference is never
+// touched by a resize.
+window.addEventListener("resize", () => {
+  const wasOccupied = drawerStripSent;
+  paintDrawer();
+  syncDrawerStrip();
+  if (drawerVisible() && !wasOccupied) inboxBecameVisible();
+});
+window.__TAURI__.event.listen("service-crashed", (e) => {
+  const [id, kind] = e.payload || [];
+  if (!id) return;
+  crashedServices.set(id, kind === "unresponsive" ? "unresponsive" : "crashed");
+  render();
+});
+window.__TAURI__.event.listen("service-recovered", (e) => {
+  const id = String(e.payload || "");
+  if (!id) return;
+  if (crashedServices.delete(id)) render();
+});
+
 // Bell button (v0.8.5): toggles the notification menu for the
 // active service. The menu is a panel like the others — opening
-// it hides the service webviews — but anchored under the button
+// it parks the service panes — but anchored under the button
 // and clamped to the viewport; outside clicks, Escape and
 // service switches close it via the shared panel machinery.
 el("notifBtn").addEventListener("click", async () => {
@@ -3310,6 +4949,9 @@ el("notifBtn").addEventListener("click", async () => {
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - menuLeft, 208));
   notifMenu.style.transformOrigin = originX + "px 0px";
   await openPanel(notifMenu);
+  // R32: openPanel resets aria-expanded for every panel change,
+  // so set it after the open lands.
+  el("notifBtn").setAttribute("aria-expanded", "true");
 });
 for (const b of notifMenu.querySelectorAll(".popItem")) {
   b.addEventListener("click", async () => {
@@ -3348,6 +4990,9 @@ el("muteBtn").addEventListener("click", async () => {
   const originX = Math.max(0, Math.min(r.left + r.width / 2 - menuLeft, 208));
   muteMenu.style.transformOrigin = originX + "px 0px";
   await openPanel(muteMenu);
+  // R32: openPanel resets aria-expanded for every panel change,
+  // so set it after the open lands.
+  el("muteBtn").setAttribute("aria-expanded", "true");
 });
 for (const b of muteMenu.querySelectorAll("[data-mute-dur]")) {
   b.addEventListener("click", async () => {
@@ -3365,11 +5010,33 @@ window.__TAURI__.event.listen("mute-toggle", () => {
 });
 setInterval(evaluateMute, 30000);
 
+// "Bebaskan RAM" (v0.18.0): one tap closes every alive service
+// except the active one, pinned ones, the split companion, and
+// services with a download in flight — Rust reuses the eviction
+// exemptions (free_ram), so the two paths cannot drift apart.
+// Sessions survive in the profile folders, so a closed service
+// re-opens in 1-3 s when picked again. The toast says the
+// honest count, or that nothing was alive to close.
+async function freeRam() {
+  if (appLocked) return;
+  try {
+    const n = await invoke("free_ram");
+    showToast(n > 0
+      ? "Bebaskan RAM: " + n + " layanan ditutup, sesi tetap tersimpan."
+      : "Tidak ada layanan lain yang hidup.");
+  } catch { showToast("Bebaskan RAM gagal."); }
+}
+el("freeRamBtn").addEventListener("click", () => { freeRam(); });
+// The tray menu's "Bebaskan RAM" arrives as a "free-ram" event
+// (Rust forwards it, like tray-mute); same path as the button.
+window.__TAURI__.event.listen("free-ram", () => { freeRam(); });
+
 // Pengaturan → Umum: sync every Mode Senyap control from the
 // stored model (called on panel paint, on resync, and after
 // each change below, so the panel never shows a stale state).
 function paintMuteSettings() {
   el("muteStatus").textContent = muteStatusText();
+  el("muteStatus").classList.toggle("on", muteEff.on);
   el("muteStopBtn").hidden = !muteEff.manual;
   el("muteSchedOn").checked = muteCfg.schedOn;
   el("muteSchedStart").value = muteCfg.schedStart;
@@ -3434,13 +5101,53 @@ function lockAutoMinutes() {
   const v = parseInt(localStorage.getItem("sodium.lockAuto") || "15", 10);
   return [0, 1, 5, 15, 30, 60].includes(v) ? v : 15;
 }
+// Lock trigger (v0.16.12, corrected in v0.19.1): the stored
+// value only decides whether the PIN lock appears when the
+// app opens — "startup" locks on every app open (the
+// behaviour since v0.15.0), "idle" opens without the lock.
+// The idle autolock below is independent and can run in
+// either mode, as it did before v0.16.12. Default "startup"
+// so existing PIN users see no silent change at open.
+function lockTriggerMode() {
+  const v = localStorage.getItem("sodium.lockTrigger") || "startup";
+  return v === "idle" ? "idle" : "startup";
+}
 function pushLockIdle() {
+  // The idle watcher always follows the chosen duration. The
+  // startup choice must not cancel it: a duration the user
+  // set is a lock they asked for.
   invoke("set_lock_idle", { minutes: lockAutoMinutes() }).catch(() => {});
+}
+// Lock note (S12, v0.17.2; wording corrected in v0.19.1): the
+// two settings can run together, and the one combination
+// that never locks at all still gets a warning. Pure, so the
+// logic test can cover every combination.
+function lockNoteText(trigger, minutes) {
+  if (trigger === "idle" && minutes === 0) return "Peringatan: kunci tidak akan pernah aktif. Pilih durasi kunci otomatis di atas, atau aktifkan kunci saat aplikasi dibuka.";
+  if (trigger === "startup" && minutes === 0) return "Aplikasi terkunci saat dibuka. Kunci otomatis tidak aktif karena durasinya Nonaktif.";
+  if (trigger === "startup") return "Keduanya aktif: aplikasi terkunci saat dibuka dan terkunci lagi setelah " + minutes + " menit tidak aktif.";
+  return "";
+}
+function paintLockNote() {
+  const n = el("lockTriggerNote");
+  if (!n) return;
+  const text = lockNoteText(lockTriggerMode(), lockAutoMinutes());
+  n.textContent = text;
+  n.hidden = !text;
 }
 
 async function lockApp() {
   if (!lockConfigured || appLocked) return;
   appLocked = true;
+  // The drawer hides for the lock (v0.19.0): a temporary
+  // drawer ends, downloads over the pin collapse back to it,
+  // and the pinned panel itself waits behind the lock screen
+  // with its preference untouched.
+  drawerLocked = true;
+  if (drawerState === "inbox" || drawerState === "downloads") drawerState = "closed";
+  if (drawerState === "downloadsOverPin") drawerState = "inboxPinned";
+  paintDrawer();
+  syncDrawerStrip();
   invoke("set_app_locked", { locked: true }).catch(() => {});
   // A leftover wrong-PIN pause from a previous lock cycle
   // must not greet the new one.
@@ -3457,6 +5164,7 @@ async function lockApp() {
   el("lockForgotText").hidden = true;
   el("lockHelloBtn").hidden = !lockHelloOn;
   el("lockScreen").hidden = false;
+  paintLoadBars();
   await invoke("set_services_visible", { visible: false }).catch(() => {});
   el("lockPin").focus();
 }
@@ -3476,6 +5184,13 @@ async function unlockApp() {
     deferredRestore = null;
     await f();
   }
+  // The pinned panel returns after unlock (v0.19.0), once any
+  // deferred boot restore has had its say.
+  drawerLocked = false;
+  paintDrawer();
+  await syncDrawerStrip();
+  paintLoadBars();
+  inboxBecameVisible();
 }
 
 // The boot gate: asked BEFORE the pinned services start and
@@ -3489,7 +5204,11 @@ async function initLockGate() {
   lockConfigured = !!(st && st.configured);
   lockHelloOn = !!(st && st.hello_on);
   if (!lockConfigured) return;
+  // Startup lock choice: "idle" opens without the lock; the
+  // independent idle watcher above still follows its duration.
+  if (lockTriggerMode() !== "startup") return;
   appLocked = true;
+  drawerLocked = true; // a pinned panel waits behind the lock
   invoke("set_app_locked", { locked: true }).catch(() => {});
   lockMuteHold = true;
   evaluateMute();
@@ -3591,12 +5310,28 @@ async function paintLockSettings() {
   el("lockOnToggle").checked = lockConfigured;
   el("lockControls").hidden = !lockConfigured;
   el("lockAutoSel").value = String(lockAutoMinutes());
+  el("lockTriggerSel").value = lockTriggerMode();
+  paintLockNote();
+  // Sidebar lock button title follows the PIN state (v0.16.12):
+  // "Kunci aplikasi" locks at once, "Atur kunci aplikasi" opens
+  // the PIN setup. Placed before the early return below so it
+  // updates even when no PIN is configured yet.
+  const lockBtn = el("lockBtn");
+  if (lockBtn) {
+    const t = lockConfigured ? "Kunci aplikasi" : "Atur kunci aplikasi";
+    lockBtn.title = t;
+    lockBtn.setAttribute("aria-label", t);
+  }
   const helloToggle = el("lockHelloToggle");
   helloToggle.checked = lockHelloOn;
   const note = el("lockHelloNote");
   if (!lockConfigured) {
+    // S22: the reason the toggle is dead must be visible —
+    // "set a PIN first" is the actionable next step, and the
+    // disabled switch itself gets a dimmed look (style.css).
     helloToggle.disabled = true;
-    note.hidden = true;
+    note.hidden = false;
+    note.textContent = "Atur PIN dulu untuk memakai Windows Hello.";
     return;
   }
   let avail = false;
@@ -3615,6 +5350,11 @@ async function paintLockSettings() {
 
 function openLockForm(mode) {
   lockFormMode = mode;
+  // The PIN form lives inside the "kunci" group, which starts
+  // folded (T2): open the group first, or the form unhides
+  // into a hidden container and focus lands on an invisible
+  // input.
+  openSetGroup("kunci");
   el("lockPinForm").hidden = false;
   el("lockFormErr").hidden = true;
   const old = el("lockOldPin"), nw = el("lockNewPin"), nw2 = el("lockNewPin2");
@@ -3680,10 +5420,46 @@ el("lockOnToggle").addEventListener("change", () => {
 });
 el("lockChangeBtn").addEventListener("click", () => openLockForm("change"));
 el("lockNowBtn").addEventListener("click", () => { lockApp(); });
+// Arrow-key navigation in every popMenu (S11, v0.17.2): the
+// menus carry role="menu", so ARIA expects Up/Down/Home/End,
+// not just Tab. One delegated listener covers the notif, mute,
+// and group menus alike.
+function nextMenuIndex(items, current, dir) {
+  if (!items.length) return -1;
+  // No item focused yet: Down starts at the first, Up at the last.
+  let i = current < 0 ? (dir > 0 ? -1 : 0) : current;
+  for (let step = 0; step < items.length; step++) {
+    i = (i + dir + items.length) % items.length;
+    if (!items[i].disabled) return i;
+  }
+  return current;
+}
+document.addEventListener("keydown", (e) => {
+  const menu = e.target && e.target.closest ? e.target.closest(".popMenu") : null;
+  if (!menu || menu.hidden) return;
+  const items = [...menu.querySelectorAll(".popItem")].filter(b => !b.disabled && b.offsetParent !== null);
+  if (!items.length) return;
+  const cur = items.indexOf(document.activeElement);
+  let next = -1;
+  if (e.key === "ArrowDown") next = nextMenuIndex(items, cur, 1);
+  else if (e.key === "ArrowUp") next = nextMenuIndex(items, cur, -1);
+  else if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = items.length - 1;
+  else return;
+  if (next >= 0) { e.preventDefault(); items[next].focus(); }
+});
+
 el("lockAutoSel").addEventListener("change", () => {
   localStorage.setItem("sodium.lockAuto", el("lockAutoSel").value);
   scheduleConfigSave();
   pushLockIdle();
+  paintLockNote();
+});
+el("lockTriggerSel").addEventListener("change", () => {
+  localStorage.setItem("sodium.lockTrigger", el("lockTriggerSel").value === "idle" ? "idle" : "startup");
+  scheduleConfigSave();
+  pushLockIdle();
+  paintLockNote();
 });
 el("lockHelloToggle").addEventListener("change", async () => {
   if (el("lockHelloToggle").checked) {
@@ -3739,7 +5515,7 @@ splitDivider.addEventListener("dblclick", async () => {
 splitDivider.addEventListener("keydown", async (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  const avail = Math.max(1, window.innerWidth - 76 - SPLIT_DIVIDER_W);
+  const avail = Math.max(1, window.innerWidth - 76 - drawerWidthPx() - SPLIT_DIVIDER_W);
   const cur = splitMainW() / avail;
   const next = Math.min(0.95, Math.max(0.05, cur + (e.key === "ArrowRight" ? 0.02 : -0.02)));
   splitRatio = next;
@@ -3828,6 +5604,22 @@ for (const b of permPanel.querySelectorAll("[data-perm-kind]")) {
     paintPermDialog();
   });
 }
+// R31: a radiogroup moves with the arrow keys — Tab enters the
+// group once, arrows move within it (and choose, like a native
+// radio group), following the S11 menu pattern.
+for (const seg of permPanel.querySelectorAll(".permSeg")) {
+  seg.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const btns = [...seg.querySelectorAll("[data-perm-kind]")];
+    const i = btns.indexOf(document.activeElement);
+    if (i === -1) return;
+    const dir = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+    const next = btns[(i + dir + btns.length) % btns.length];
+    next.focus();
+    next.click();
+    e.preventDefault();
+  });
+}
 el("permSave").addEventListener("click", async () => {
   savePermChoices();
   await closePanels();
@@ -3854,11 +5646,60 @@ function updateSourceUrl() {
 }
 let appVer = "";
 let updateAssetUrl = "";
+let updateReleaseUrl = ""; // S26: the release page, for "Buka di browser"
+let updateAssetSha256 = ""; // S7: digest GitHub publishes for the setup asset
 let pendingLatest = "";
+let installerVerified = false; // S7: true only after the hash matched
+function installerReady() {
+  // The installer may only run from a file this session
+  // actually downloaded (T8): installerPath can also be
+  // restored from an old history entry, and an imported entry
+  // can point it at any local .exe. A previous session's
+  // installer must be downloaded again — a small price for
+  // closing that hole.
+  return !!installerPath
+    && sessionDownloadPaths.has(installerPath)
+    && downloads.some(d => d.source === "sodium-update" && d.path === installerPath);
+}
 function refreshUpdateButtons() {
-  const ready = !!installerPath;
+  // S7: the Install button appears only when the installer
+  // was downloaded this session AND its hash verified.
+  const ready = installerReady() && installerVerified;
   el("updateInstall").hidden = !ready;
-  el("updateDownload").hidden = ready;
+  // S26: with no setup.exe asset there is nothing to download —
+  // hide the button instead of pointing it at a web page.
+  el("updateDownload").hidden = ready || !updateAssetUrl;
+}
+// S7 (v0.17.2): verify the downloaded installer against the
+// digest GitHub published for it. Install stays unavailable
+// until the hash matches — or if no hash could be obtained.
+function updateNote(text) {
+  const n = el("updateNote");
+  if (!n) return;
+  n.textContent = text;
+  n.hidden = !text;
+}
+async function verifyInstaller() {
+  installerVerified = false;
+  updateNote("");
+  refreshUpdateButtons();
+  if (!installerReady()) return;
+  if (!updateAssetSha256) {
+    updateNote("Hash installer tidak didapat dari GitHub — tombol Instal tidak tersedia.");
+    refreshUpdateButtons();
+    return;
+  }
+  updateNote("Memverifikasi hash installer…");
+  try {
+    const hash = String(await invoke("file_sha256", { path: installerPath })).toLowerCase();
+    installerVerified = hash === updateAssetSha256;
+    updateNote(installerVerified
+      ? "Hash installer cocok (SHA-256) — aman dijalankan."
+      : "Hash installer TIDAK cocok — file ini tidak akan dijalankan. Unduh lagi.");
+  } catch {
+    updateNote("Hash installer tidak bisa dihitung — tombol Instal tidak tersedia.");
+  }
+  refreshUpdateButtons();
 }
 // Persistent dot on the top-bar update button while a newer
 // version is known to exist: it survives the panel being closed
@@ -3867,8 +5708,11 @@ function refreshUpdateDot() {
   el("updateDot").hidden = !pendingLatest;
 }
 function versionNewer(latest, current) {
-  const a = String(latest).split(".").map(n => parseInt(n, 10) || 0);
-  const b = String(current).split(".").map(n => parseInt(n, 10) || 0);
+  // Prerelease suffixes are stripped before the numeric compare,
+  // so a prerelease tag reads as its base version while a higher
+  // base still counts as newer.
+  const a = String(latest).split("-")[0].split(".").map(n => parseInt(n, 10) || 0);
+  const b = String(current).split("-")[0].split(".").map(n => parseInt(n, 10) || 0);
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
     if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
   }
@@ -3894,8 +5738,17 @@ async function checkUpdate(manual) {
       if (manual) showToast("Sodium sudah versi terbaru (v" + appVer + ").");
       return;
     }
-    const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name)) || (rel.assets || [])[0];
-    updateAssetUrl = asset ? asset.browser_download_url : rel.html_url;
+    const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name));
+    // S7 (v0.17.2): no "first asset" fallback — only a setup
+    // installer is accepted. The digest GitHub publishes for
+    // the asset is the trust anchor for the Install button.
+    // S26: no fallback to the release page — a Download button
+    // that opens a web page is not a download. The release page
+    // stays reachable through "Buka di browser" (updateReleaseUrl).
+    updateAssetUrl = asset ? asset.browser_download_url : "";
+    updateReleaseUrl = rel.html_url || "";
+    updateAssetSha256 = asset && typeof asset.digest === "string"
+      ? String(asset.digest).replace(/^sha256:/i, "").toLowerCase() : "";
     pendingLatest = latest;
     // An installer for this exact version may already sit in the
     // download history (e.g. downloaded in a previous session).
@@ -3904,6 +5757,10 @@ async function checkUpdate(manual) {
       if (d) installerPath = d.path;
     }
     refreshUpdateButtons();
+    if (installerReady()) verifyInstaller();
+    // S26: say plainly when the release carries no setup.exe —
+    // the Download button is hidden, the browser link is the way.
+    if (!asset) updateNote("Rilis ini tidak membawa installer setup.exe — unduh dari halaman rilis lewat \"Buka di browser\".");
     refreshUpdateDot();
     el("updateTitle").textContent = "Sodium v" + latest + " tersedia";
     el("updateBody").textContent = (rel.body || "").trim() || "Catatan rilis tidak tersedia.";
@@ -3929,7 +5786,7 @@ el("updateBtn").addEventListener("click", () => {
 });
 el("updateLater").addEventListener("click", closePanels);
 el("updateBrowser").addEventListener("click", () => {
-  if (updateAssetUrl) invoke("open_external", { url: updateAssetUrl }).catch(() => {});
+  if (updateReleaseUrl) invoke("open_external", { url: updateReleaseUrl }).catch(() => {});
   closePanels();
 });
 el("updateDownload").addEventListener("click", () => {
@@ -3945,7 +5802,13 @@ el("updateDownload").addEventListener("click", () => {
   closePanels();
 });
 el("updateInstall").addEventListener("click", async () => {
-  if (!installerPath) return;
+  if (!installerReady()) { showToast("Installer belum diunduh di sesi ini — unduh lagi."); return; }
+  if (!installerVerified) { showToast("Installer belum terverifikasi — tunggu verifikasi hash selesai."); return; }
+  // S30: re-hash at click time — the file may have been replaced
+  // after the earlier verification. The fresh hash, not the
+  // flag, decides whether the installer runs.
+  await verifyInstaller();
+  if (!installerVerified) { showToast("Verifikasi hash gagal — instalasi dibatalkan."); return; }
   try {
     await invoke("run_installer", { path: installerPath });
   } catch {
@@ -3957,13 +5820,26 @@ el("updateInstall").addEventListener("click", async () => {
 // (adblock/youtube.js) and injected by Rust into YouTube service
 // webviews at creation time. It updates independently of app
 // releases: this UI periodically downloads the newest script from
-// the repo, stores it (localStorage, mirrored to config.json) and
-// hands it to Rust via set_adblock_script. The copy bundled with
+// the repo, stores it in localStorage only (M1, 5 Des 2026: never
+// mirrored to config.json, imported, or exported) and hands it to
+// Rust via set_adblock_script. The copy bundled with
 // the app is the fallback until a download succeeds. The on/off
 // switch is global for every youtube.com service.
 const ADBLOCK_BUNDLED_VERSION = "1.0.0";
 const ADBLOCK_MANIFEST_URL = "https://raw.githubusercontent.com/aindranto/Sodium/main/adblock/manifest.json";
 const ADBLOCK_SCRIPT_URL = "https://raw.githubusercontent.com/aindranto/Sodium/main/adblock/youtube.js";
+// S6 (v0.17.2): the expected SHA-256 of the adblock script in
+// the repo (adblock/youtube.js v1.1.0). A downloaded script
+// whose hash does not match is refused, so a compromised repo
+// or a corrupted download cannot inject code into YouTube
+// webviews. Changing the script means shipping a new app
+// release carrying the new hash (see BLUEPRINT §48).
+const ADBLOCK_EXPECTED_SHA256 = "9af071a83286acdb9dcefa929f7fa6d846a917b2b4a13bd81cd8c568df35cb94";
+async function sha256Hex(text) {
+  if (!window.crypto || !crypto.subtle) throw new Error("no subtle crypto");
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
 let ytAdblockEnabled = localStorage.getItem("sodium.ytAdblock") !== "0";
 function ytAdblockInfo() {
   try { return JSON.parse(localStorage.getItem("sodium.ytAdblockInfo") || "{}"); } catch { return {}; }
@@ -3977,7 +5853,21 @@ function ytAdblockVersion() {
 async function pushAdblockToRust() {
   try { await invoke("set_adblock_enabled", { enabled: ytAdblockEnabled }); } catch { /* older Rust */ }
   const script = localStorage.getItem("sodium.ytAdblockScript");
-  if (script) { try { await invoke("set_adblock_script", { script }); } catch { /* older Rust */ } }
+  if (!script) return;
+  // R41: the stored script may predate the hash pin (or have
+  // been edited by hand) — verify it before handing it to Rust.
+  // A mismatch is dropped and the version reset, so the next
+  // check re-downloads; Rust keeps its bundled script meanwhile.
+  try {
+    if ((await sha256Hex(script)) !== ADBLOCK_EXPECTED_SHA256) {
+      localStorage.removeItem("sodium.ytAdblockScript");
+      const info = ytAdblockInfo();
+      info.version = ADBLOCK_BUNDLED_VERSION;
+      saveYtAdblockInfo(info);
+      return;
+    }
+  } catch { return; }
+  try { await invoke("set_adblock_script", { script }); } catch { /* older Rust */ }
 }
 async function checkYtAdblock(manual) {
   try {
@@ -3993,6 +5883,11 @@ async function checkYtAdblock(manual) {
       if (!sres.ok) throw new Error("http " + sres.status);
       const text = await sres.text();
       if (!text || !text.includes("youtube.com")) throw new Error("bad script");
+      // S6: the download is only trusted when its SHA-256
+      // matches the hash pinned above; anything else is refused
+      // before it is stored or handed to Rust.
+      const hash = await sha256Hex(text);
+      if (hash !== ADBLOCK_EXPECTED_SHA256) throw new Error("bad hash");
       localStorage.setItem("sodium.ytAdblockScript", text); scheduleConfigSave();
       info.version = latest;
       info.source = "Unduhan";
@@ -4003,8 +5898,10 @@ async function checkYtAdblock(manual) {
       saveYtAdblockInfo(info);
       if (manual) showToast("Adblock YouTube sudah versi terbaru (v" + ytAdblockVersion() + ").");
     }
-  } catch {
-    if (manual) showToast("Gagal memeriksa update adblock — periksa koneksi internet.");
+  } catch (err) {
+    if (manual) showToast(String(err && err.message) === "bad hash"
+      ? "Adblock YouTube gagal diperbarui — skrip tidak cocok (hash salah)."
+      : "Gagal memeriksa update adblock — periksa koneksi internet.");
   }
   if (!settingsPanel.hidden && settingsSectionName === "adblock") paintAdblockPanel();
 }
@@ -4051,10 +5948,45 @@ window.__TAURI__.event.listen("unread-changed", (e) => {
 // Ctrl+1..9 also arrives from Rust as a global shortcut while the
 // Sodium window is focused (registered on window focus, released on
 // blur), because keydown inside a service webview never reaches this UI.
+// S25 (v0.17.2): one helper for "switch, or open the menu when
+// the service is off" — the sidebar click, the JS shortcut, the
+// palette and the global Rust shortcut all share it, so the
+// S17 rule cannot drift apart again.
+async function switchOrOpenCtx(s) {
+  if (!s) return;
+  if (disabled.has(s.id)) { await openCtx(s); return; }
+  await switchTo(s);
+}
+
 window.__TAURI__.event.listen("shortcut-switch", (e) => {
   if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
-  const s = services[Number(e.payload)];
-  if (s) switchTo(s);
+  // Ctrl+1..9 follows the main rail (v0.19.0), parked
+  // disabled services hold no number — same list the JS
+  // fallback shortcut uses.
+  const s = railServices()[Number(e.payload)];
+  if (s) switchOrOpenCtx(s);
+});
+
+// Ctrl+Tab / Ctrl+Shift+Tab from Rust (global shortcut while the
+// window is focused, v0.18.0): step through the services in
+// sidebar order — the order set in Settings — NOT the
+// most-recently-used order (Agung, 8 Des 2026). Wraps around
+// (last to first, first to last); disabled services are skipped,
+// and a service not yet alive opens when reached, like a
+// sidebar click. Known trade-off (from the 7 Dec research):
+// the global shortcut takes Ctrl+Tab from service pages that
+// use it themselves; WhatsApp and Sheets do not.
+function cycleStep(n, cur, dir) {
+  return ((cur + dir) % n + n) % n;
+}
+window.__TAURI__.event.listen("shortcut-cycle", (e) => {
+  if (appLocked) return; // v0.15.0: all global shortcuts are dead while locked
+  const dir = Number(e.payload) >= 0 ? 1 : -1;
+  const enabled = services.filter(s => !disabled.has(s.id));
+  if (enabled.length < 2) return;
+  let idx = enabled.findIndex(s => s.id === activeId);
+  if (idx < 0) idx = dir > 0 ? -1 : 0;
+  switchOrOpenCtx(enabled[cycleStep(enabled.length, idx, dir)]);
 });
 
 // Ctrl+, from Rust (global shortcut while the window is
@@ -4589,7 +6521,9 @@ async function runQuickAction(entry, key) {
     await closePanels();
     if (!activeId) { switchTo(s); return; }
     if (!splitOn) await enterSplit(false);
-    if (!splitOn) return; // the gate failed between render and keypress
+    // R36: same as the menu path — the gate can fail between
+    // render and keypress; say so instead of doing nothing.
+    if (!splitOn) { showToast("Tampilan split tidak tersedia di ukuran jendela ini."); return; } // the gate failed between render and keypress
     if (companionId !== s.id) await setCompanion(s);
   } else if (key === "e") {
     await closePanels();
@@ -4603,8 +6537,7 @@ async function activateQuick(entry) {
   const s = entry.svc;
   await closePanels();
   // Disabled services open their menu instead, like a sidebar click.
-  if (disabled.has(s.id)) { await openCtx(s); return; }
-  switchTo(s);
+  await switchOrOpenCtx(s);
 }
 
 quickSearch.addEventListener("input", () => renderQuickList(quickSearch.value));
@@ -4640,6 +6573,41 @@ window.__TAURI__.event.listen("quick-switch", () => { if (!appLocked) openQuickS
 // folders and deliberately do NOT travel with it.
 el("exportBtn").addEventListener("click", exportConfig);
 el("importBtn").addEventListener("click", importConfig);
+// Restore the pre-import backup (T5): backupCurrentConfig
+// writes sodium.preImportBackup on every confirmed import, and
+// until now nothing ever read it back — the dialog's promise
+// of a backup had no path to redeem it. The button lives in
+// Data & Tentang and is only enabled while a backup exists.
+function readPreImportBackup() {
+  try {
+    const b = JSON.parse(localStorage.getItem("sodium.preImportBackup") || "null");
+    if (!b || typeof b !== "object" || !b.data || typeof b.data !== "object") return null;
+    return b;
+  } catch { return null; }
+}
+function paintRestoreBackupBtn() {
+  const b = readPreImportBackup();
+  const btn = el("restoreBackupBtn");
+  btn.disabled = !b;
+  btn.title = b ? "Cadangan dari " + new Date(b.at).toLocaleString("id-ID") : "Belum ada cadangan impor";
+}
+el("restoreBackupBtn").addEventListener("click", () => {
+  const b = readPreImportBackup();
+  if (!b) { showToast("Belum ada cadangan impor."); return; }
+  const when = b.at ? new Date(b.at).toLocaleString("id-ID") : "";
+  openConfirm({
+    title: "Pulihkan cadangan sebelum impor",
+    body: "Mengembalikan konfigurasi ke keadaan sebelum impor terakhir" + (when ? " (" + when + ")" : "") + ". Konfigurasi saat ini akan diganti. Sesi login di tiap layanan tidak berubah. Lanjutkan?",
+    okLabel: "Pulihkan",
+    returnTo: settingsPanel,
+    onOk: async () => {
+      try { await applyImport({ rev: b.rev, data: b.data }); }
+      catch { showToast("Pemulihan cadangan gagal."); return; }
+      await openSettings("data");
+      showToast("Cadangan sebelum impor dipulihkan.");
+    },
+  });
+});
 
 async function exportConfig() {
   const data = {};
@@ -4678,9 +6646,42 @@ function validateImport(snap) {
     if (typeof s.id !== "string" || !/^[a-z0-9-]+$/.test(s.id)) throw new Error("id");
     if (typeof s.name !== "string" || !s.name.trim()) throw new Error("name");
     if (typeof s.url !== "string" || !/^https?:\/\//i.test(s.url)) throw new Error("url");
+    // R43: the import path used to skip the URL validator the
+    // add/edit paths use — a host-less or userinfo URL slipped
+    // through. And s.img rode in unchecked (a file:// or a
+    // tracking pixel would load on every sidebar render).
+    if (!validateServiceUrl(s.url).ok) throw new Error("url");
+    if (s.img !== undefined) {
+      const img = String(s.img);
+      const imgOk = (img.startsWith("data:image/") && img.includes(";base64,") && img.length <= 700 * 1024)
+        || /^https:\/\//i.test(img);
+      if (!imgOk) delete s.img;
+    }
     if (s.color !== undefined && !hex.test(String(s.color))) s.color = "#262a33";
     if (s.iconColor !== undefined && !hex.test(String(s.iconColor))) s.iconColor = "#ffffff";
   }
+  // Duplicate ids inside the file are healed, not rejected
+  // (v0.16.6) — the same coercive style as the colour fields
+  // above: the first occurrence keeps its id, later twins are
+  // minted fresh ones before the list is stored.
+  healDuplicateIds(list);
+  // M1 (5 Des 2026): drop any adblock script the file carries.
+  // The script key is not in CFG_KEYS, so applyImport would
+  // ignore it — but strip it here too, so no later code path
+  // can ever pick it up from the snapshot.
+  delete snap.data["sodium.ytAdblockScript"];
+  // Group names are stored title-cased (v0.17.0): an old export
+  // carrying lowercase names is normalised on import, in the
+  // services and in the group list alike.
+  for (const s of list) {
+    if (s.group) s.group = normalizeGroupName(s.group);
+  }
+  try {
+    const importedGroups = JSON.parse(snap.data["sodium.groups"] || "[]");
+    if (Array.isArray(importedGroups)) {
+      snap.data["sodium.groups"] = JSON.stringify(importedGroups.map(g => normalizeGroupName(g)).filter(Boolean));
+    }
+  } catch { /* leave the group list as the file has it */ }
   // The sanitised list is what applyImport will store.
   snap.data["sodium.services"] = JSON.stringify(list);
   // sodium.maxAlive must be one of the values the settings
@@ -4695,6 +6696,135 @@ function validateImport(snap) {
       && !MAX_ALIVE_VALUES.includes(String(snap.data["sodium.maxAlive"]))) {
     const curMax = localStorage.getItem("sodium.maxAlive");
     snap.data["sodium.maxAlive"] = MAX_ALIVE_VALUES.includes(String(curMax)) ? String(curMax) : "1";
+  }
+  // S1 (v0.17.2): the keys below used to ride the import
+  // unvalidated. A wild zoom ("abc" or 999) failed serde in
+  // Rust and the service could not be opened at all; wild
+  // pinned/disabled/split values could do the same elsewhere.
+  // Coercive style, like the colour and maxAlive fields above:
+  // drop what cannot be trusted, keep the rest.
+  const serviceIds = new Set(list.map(s => s.id));
+  try {
+    const rawZoom = snap.data["sodium.zoomByService"];
+    if (rawZoom !== undefined) {
+      const parsedZoom = JSON.parse(rawZoom);
+      if (!parsedZoom || typeof parsedZoom !== "object" || Array.isArray(parsedZoom)) {
+        delete snap.data["sodium.zoomByService"];
+      } else {
+        const cleanZoom = {};
+        for (const [id, v] of Object.entries(parsedZoom)) {
+          if (serviceIds.has(id) && typeof v === "number" && ZOOM_STEPS.includes(v)) cleanZoom[id] = v;
+        }
+        snap.data["sodium.zoomByService"] = JSON.stringify(cleanZoom);
+      }
+    }
+  } catch { delete snap.data["sodium.zoomByService"]; }
+  for (const key of ["sodium.pinned", "sodium.disabled"]) {
+    try {
+      const rawIds = snap.data[key];
+      if (rawIds !== undefined) {
+        const parsed = JSON.parse(rawIds);
+        snap.data[key] = JSON.stringify(
+          Array.isArray(parsed) ? [...new Set(parsed.filter(x => typeof x === "string" && serviceIds.has(x)))] : []);
+      }
+    } catch { snap.data[key] = "[]"; }
+  }
+  // The pinned notification panel (v0.19.0): only the exact
+  // value "1" pins; anything else in the file is dropped, so
+  // a hand-edited value can never pin by accident.
+  if (snap.data["sodium.inboxPinned"] !== undefined
+      && snap.data["sodium.inboxPinned"] !== "1") {
+    delete snap.data["sodium.inboxPinned"];
+  }
+  const splitR = parseFloat(snap.data["sodium.splitRatio"]);
+  if (snap.data["sodium.splitRatio"] !== undefined && !(Number.isFinite(splitR) && splitR > 0 && splitR < 1)) {
+    delete snap.data["sodium.splitRatio"];
+  }
+  if (snap.data["sodium.splitCompanion"] !== undefined) {
+    // R38: the companion must exist, not be disabled, and not be
+    // the imported last-active service — otherwise it is dropped
+    // here instead of being cleaned up at the next split entry.
+    const comp = String(snap.data["sodium.splitCompanion"]);
+    let compBad = !list.some(s => s.id === comp);
+    if (!compBad) {
+      try {
+        const dis = JSON.parse(snap.data["sodium.disabled"] || "[]");
+        if (Array.isArray(dis) && dis.includes(comp)) compBad = true;
+      } catch { /* treated as not disabled */ }
+      if (String(snap.data["sodium.lastActive"] || "") === comp) compBad = true;
+    }
+    if (compBad) delete snap.data["sodium.splitCompanion"];
+  }
+  // S29 (v0.17.2): the global zoom and icon size also ride the
+  // import unvalidated — a wild zoom ("999") breaks every
+  // service view, a wild icon size blows up the sidebar.
+  if (snap.data["sodium.zoom"] !== undefined) {
+    const z = parseFloat(snap.data["sodium.zoom"]);
+    if (!ZOOM_STEPS.includes(z)) delete snap.data["sodium.zoom"];
+  }
+  if (snap.data["sodium.iconSize"] !== undefined) {
+    const iz = parseInt(snap.data["sodium.iconSize"], 10);
+    if (![40, 48, 56].includes(iz)) delete snap.data["sodium.iconSize"];
+  }
+  if (snap.data["sodium.theme"] !== undefined) {
+    if (!["obsidian", "glass"].includes(snap.data["sodium.theme"])) delete snap.data["sodium.theme"];
+  }
+  // S5 (v0.17.2): lock settings never ride an import — the
+  // user's own lock stays exactly as it is. Overwrite with
+  // the current values (or drop the keys when no lock is set,
+  // so applyImport leaves them untouched either way).
+  for (const k of ["sodium.lockTrigger", "sodium.lockAuto"]) {
+    const cur = localStorage.getItem(k);
+    if (cur === null) delete snap.data[k];
+    else snap.data[k] = cur;
+  }
+  // Download history rides the import (T8): an imported entry
+  // can point open_file / run_installer at any local file, so
+  // entries must be well-shaped and their source must be one
+  // the file itself knows — a service it carries, the updater,
+  // or blank. Anything else is dropped, never rejected whole:
+  // the coercive style of the colour and maxAlive fields above.
+  // (Path existence cannot be checked here — that is the
+  // session gate at open/install time.)
+  const DL_STATUSES = ["completed", "failed", "cancelled"];
+  try {
+    const rawDl = snap.data["sodium.downloads"];
+    if (rawDl !== undefined) {
+      const parsedDl = JSON.parse(rawDl);
+      if (!Array.isArray(parsedDl)) {
+        snap.data["sodium.downloads"] = "[]";
+      } else {
+        const knownSources = new Set(list.map(s => s.id));
+        knownSources.add("sodium-update");
+        knownSources.add("");
+        const cleanDl = parsedDl.filter(d => {
+          if (!d || typeof d !== "object" || Array.isArray(d)) return false;
+          if (typeof d.name !== "string" || typeof d.path !== "string") return false;
+          if (typeof d.time !== "number") return false;
+          if (d.status !== undefined && !DL_STATUSES.includes(d.status)) return false;
+          if (d.source !== undefined && !knownSources.has(String(d.source))) return false;
+          return true;
+        });
+        // R38: the download history is capped at 50 like the live
+        // store (saveDownloads) — an import must not grow it
+        // without bound.
+        snap.data["sodium.downloads"] = JSON.stringify(cleanDl.slice(0, 50));
+      }
+    }
+  } catch { snap.data["sodium.downloads"] = "[]"; }
+  // R44: a hand-edited version newer than the bundled script
+  // freezes adblock updates forever (nothing is ever "newer"),
+  // and a lastCheck in the future skips the 24h check — drop
+  // the whole record so the next check starts from the bundle.
+  if (snap.data["sodium.ytAdblockInfo"] !== undefined) {
+    try {
+      const info = JSON.parse(snap.data["sodium.ytAdblockInfo"]);
+      const verOk = info && typeof info.version === "string"
+        && /^\d+\.\d+\.\d+$/.test(info.version)
+        && !versionNewer(info.version, ADBLOCK_BUNDLED_VERSION);
+      const checkOk = !info || typeof info.lastCheck !== "number" || info.lastCheck <= Date.now();
+      if (!verOk || !checkOk) delete snap.data["sodium.ytAdblockInfo"];
+    } catch { delete snap.data["sodium.ytAdblockInfo"]; }
   }
   return list;
 }
@@ -4711,7 +6841,14 @@ function backupCurrentConfig() {
   }
   try {
     localStorage.setItem("sodium.preImportBackup", JSON.stringify({ rev: cfgRev, data, at: Date.now() }));
-  } catch { /* storage full: the import still proceeds */ }
+    return true;
+  } catch {
+    // R35: the caller now knows the backup failed, so the
+    // dialog's promise ("a backup is saved first") is corrected
+    // instead of failing silently. The import itself still
+    // proceeds — it validates first.
+    return false;
+  }
 }
 
 async function importConfig() {
@@ -4750,26 +6887,84 @@ async function importConfig() {
     body: "Impor akan mengganti seluruh konfigurasi Sodium saat ini — daftar layanan, pin, kelompok, zoom, dan pengaturan — dengan isi file ini: " + importedServices.length + " layanan dan " + grpNames.size + " kelompok. Sesi login di tiap layanan tidak berubah. Cadangan konfigurasi saat ini disimpan otomatis sebelum impor. Lanjutkan?",
     okLabel: "Impor",
     fromManage: true,
-    onOk: async () => { backupCurrentConfig(); await applyImport(snap); },
+    onOk: async () => {
+      // R35: a failed pre-import backup must not stay silent —
+      // the import still runs (it validates first), but the
+      // user is told there is no backup to roll back to.
+      if (!backupCurrentConfig()) {
+        showToast("Cadangan konfigurasi gagal disimpan (penyimpanan penuh) — impor tetap lanjut tanpa cadangan.");
+      }
+      try { await applyImport(snap); }
+      catch { showToast("Impor gagal — konfigurasi lama dipulihkan."); }
+    },
   });
 }
 
 async function applyImport(snap) {
   const oldUrls = new Map(services.map(s => [s.id, s.url]));
   const oldPinned = new Set(pinned);
-
+  // Snapshot the current configuration before touching it
+  // (T5): if anything fails mid-way, the stored config rolls
+  // back to this snapshot instead of ending up half-old,
+  // half-new — and the in-memory state is reloaded from it.
+  const prevSnap = snapshotConfigData();
+  const restorePrevConfig = () => restoreConfigSnapshot(prevSnap.data, prevSnap.rev);
   applyingConfig = true;
-  for (const k of CFG_KEYS) {
-    if (k in snap.data) localStorage.setItem(k, snap.data[k]);
-    else localStorage.removeItem(k);
+  try {
+    for (const k of CFG_KEYS) {
+      if (k in snap.data) localStorage.setItem(k, snap.data[k]);
+      else localStorage.removeItem(k);
+    }
+    if (typeof snap.rev === "number") cfgRev = snap.rev;
+    localStorage.setItem("sodium.cfgRev", String(cfgRev));
+    applyingConfig = false;
+    scheduleConfigSave();
+    await reloadImportedState(oldUrls, oldPinned);
+  } catch (err) {
+    applyingConfig = false;
+    // Roll the stored configuration back, re-mirror it, and
+    // reload the in-memory state from it — the app ends up on
+    // the old configuration, not a half-applied mix. Webviews
+    // the failed run already closed stay closed (their
+    // sessions survive in the profile folders; re-clicking the
+    // service recreates them).
+    restorePrevConfig();
+    scheduleConfigSave();
+    try { await reloadImportedState(oldUrls, oldPinned); } catch {}
+    throw err;
   }
-  if (typeof snap.rev === "number") cfgRev = snap.rev;
-  localStorage.setItem("sodium.cfgRev", String(cfgRev));
-  applyingConfig = false;
-  scheduleConfigSave();
+  showToast("Konfigurasi diimpor.");
+}
 
-  // Reload the in-memory state, mirroring applyConfigFromRust().
+// Snapshot / restore of the stored configuration (T5): the
+// rollback pair for applyImport. Kept as named helpers so the
+// logic is testable on its own (see /tmp/test-audit-01700.js).
+function snapshotConfigData() {
+  const data = {};
+  for (const k of CFG_KEYS) {
+    const v = localStorage.getItem(k);
+    if (v !== null) data[k] = v;
+  }
+  return { data, rev: cfgRev };
+}
+function restoreConfigSnapshot(prevData, prevRev) {
+  for (const k of CFG_KEYS) {
+    try {
+      if (k in prevData) localStorage.setItem(k, prevData[k]);
+      else localStorage.removeItem(k);
+    } catch {}
+  }
+  cfgRev = prevRev;
+  try { localStorage.setItem("sodium.cfgRev", String(cfgRev)); } catch {}
+}
+
+// Reload the in-memory state from localStorage after an import
+// (or after a rollback): services, pins, groups, prefs, and the
+// Rust-side settings. Split out of applyImport so a failed
+// import can run it a second time against the restored config.
+async function reloadImportedState(oldUrls, oldPinned) {
   services = store.load();
+  if (healDuplicateIds(services) > 0) store.save(services);
   pinned = store.pinned();
   disabled = store.disabled();
   loadGroups();
@@ -4777,10 +6972,14 @@ async function applyImport(snap) {
   showNames = localStorage.getItem("sodium.showNames") === "1";
   iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
   applyIconSize();
+  theme = localStorage.getItem("sodium.theme") || "obsidian";
+  if (theme !== "glass") theme = "obsidian";
+  applyTheme();
   try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
   try { downloads = JSON.parse(localStorage.getItem("sodium.downloads") || "[]"); } catch { downloads = []; }
   renderDlBtn();
   el("showNamesToggle").checked = showNames;
+  el("themeSel").value = theme;
   el("maxAlive").value = localStorage.getItem("sodium.maxAlive") || "1";
   el("updateSourceSel").value = getUpdateSource();
 
@@ -4824,11 +7023,36 @@ async function applyImport(snap) {
     invoke("split_set_companion", { id: null, url: null }).catch(() => {});
   }
   if (activeGone && splitOn) await exitSplit();
+  // A service the import disabled must not stay alive behind
+  // its parked icon (v0.19.0): close its webview (profile
+  // kept), clear crash state, and hand the screen back to the
+  // welcome view if it was the active one.
+  for (const s of services) {
+    if (!disabled.has(s.id)) continue;
+    crashedServices.delete(s.id);
+    await invoke("close_webview", { id: s.id }).catch(() => {});
+    if (activeId === s.id) {
+      activeId = null;
+      el("activeName").textContent = "Sodium";
+      el("welcome").style.display = "";
+      showZoom();
+      if (splitOn) await exitSplit();
+    }
+    if (companionId === s.id) {
+      companionId = null;
+      splitPicking = false;
+      saveSplitPrefs();
+      invoke("split_set_companion", { id: null, url: null }).catch(() => {});
+    }
+  }
   layoutSplitChrome();
 
   render();
   renderManage();
-  showToast("Konfigurasi diimpor.");
+  // The pinned notification panel follows the imported
+  // preference (v0.19.0); a modal still up keeps it suspended
+  // until it closes.
+  await applyInboxPinnedPref();
 }
 
 // Keyboard: Escape closes the link popup or any open panel;
@@ -4850,6 +7074,9 @@ window.addEventListener("keydown", async (e) => {
     // that is parked behind the picker (v0.9.1).
     if (splitPicking) { await cancelSplitPick(); return; }
     if (!groupMenu.hidden) { hideGroupMenu(); return; }
+    if (!inboxMenu.hidden) { hideInboxMenu(); return; }
+    if (!dlMenu.hidden) { hideDlMenu(); return; }
+    if (!agentMenu.hidden) { hideAgentMenu(); return; }
     if (linkPopupOpen) { await closeLinkPopup(); return; }
     const open = allPanels.find(p => !p.hidden);
     if (open) {
@@ -4858,12 +7085,27 @@ window.addEventListener("keydown", async (e) => {
       // edit dialog; Escape on a dirty edit draft asks first.
       if (open === confirmPanel && confirmReturnTo) { await cancelConfirm(); return; }
       if (open === editPanel && editIsDirty()) { confirmDiscardEdit(); return; }
+      // R34: Escape on a typed group name asks first, like edit.
+      if (open === groupNamePanel && groupNameIsDirty()) { askDiscardGroupName(); return; }
+      if (open === settingsPanel && settingsReturnEditId) { await closeSettingsOrReturn(); return; }
+      if (open === quickPanel) { await dismissQuickSwitch(); return; }
       await closePanels();
+      return;
+    }
+    // No modal: Escape is an outside press for the drawer
+    // (v0.19.0) — downloads over the pin fall back to the
+    // pinned notifications, a temporary drawer closes, and
+    // the pinned panel itself ignores Escape.
+    if (drawerState !== "closed" && drawerState !== "inboxPinned") {
+      drawerOutsidePress();
       return;
     }
   }
   if ((e.ctrlKey || e.metaKey) && /^[1-9]$/.test(e.key)) {
-    const s = services[Number(e.key) - 1]; if (s) switchTo(s);
+    // Ctrl+1..9 follows the main rail (v0.19.0): parked
+    // disabled services are not on it, so they hold no number.
+    const s = railServices()[Number(e.key) - 1];
+    if (s) switchOrOpenCtx(s);
   }
   // Ctrl+, opens Settings (v0.12.0) — same fallback role as
   // Alt+Space above: inside a service webview the Rust global
@@ -5613,6 +7855,15 @@ el("linkPrint").addEventListener("click", () => {
 // working copy first; only then are settings pushed to Rust and
 // the last session restored.
 init();
+// Boot-restore note (S18, v0.17.2): when the last service
+// cannot be restored, say why instead of showing a bare
+// welcome screen. Pure, so the logic test can cover it.
+function bootRestoreNote(last, isDisabled) {
+  if (!last) return "Layanan terakhir sudah tidak ada — pilih layanan di sidebar.";
+  if (isDisabled) return "Layanan terakhir (" + last.name + ") nonaktif dan parkir di tombol layanan nonaktif di bawah sidebar.";
+  return "";
+}
+
 async function init() {
   await applyConfigFromRust();
 
@@ -5687,20 +7938,39 @@ async function init() {
     } else {
       const lastId = localStorage.getItem("sodium.lastActive");
       const last = services.find(s => s.id === lastId);
-      if (last && !disabled.has(last.id)) await switchTo(last);
+      let mainRestored = false;
+      if (last && !disabled.has(last.id)) { await switchTo(last); mainRestored = true; }
+      else if (lastId) {
+        // S18 (v0.17.2): say why the welcome screen is showing
+        // instead of the last service.
+        el("ramNote").textContent = bootRestoreNote(last, last ? disabled.has(last.id) : false);
+      }
       // Split view restore: the mode only comes back when it
-      // was still ON when Sodium was last closed — the
+      // was still ON when Sodium was closed — the
       // persisted sodium.splitOn flag (v0.15.1) decides, not
       // the mere existence of a stored companion (the choice
       // is kept across exits on purpose, so re-entering split
       // restores the same companion). enterSplit additionally
       // checks the gate right now and that the stored
       // companion is still usable next to the restored main.
-      if (localStorage.getItem("sodium.splitOn") === "1") await enterSplit();
+      // R37: split can only come back with a main service — if
+      // the main restore failed, say so instead of silently
+      // leaving the flag set for next boot.
+      if (localStorage.getItem("sodium.splitOn") === "1") {
+        if (mainRestored) await enterSplit();
+        else el("ramNote").textContent += " Tampilan split tidak dipulihkan karena layanan terakhir tidak bisa dibuka.";
+      }
     }
   };
   if (appLocked) deferredRestore = restoreSession;
   else await restoreSession();
+  // A pinned notification panel reopens now (v0.19.0): config
+  // is loaded and the last session restored, so it never
+  // flashes over the welcome screen or steals focus. Behind
+  // the lock or the first-run picker it stays suspended and
+  // returns when they close.
+  drawerBootReady = true;
+  await applyInboxPinnedPref();
   scheduleAutoUpdateChecks();
   scheduleYtAdblockCheck();
 }
@@ -5742,6 +8012,7 @@ async function applyConfigFromRust() {
     localStorage.setItem("sodium.cfgRev", String(cfgRev));
     applyingConfig = false;
     services = store.load();
+    if (healDuplicateIds(services) > 0) store.save(services);
     pinned = store.pinned();
     disabled = store.disabled();
     loadGroups();
@@ -5749,7 +8020,11 @@ async function applyConfigFromRust() {
     showNames = localStorage.getItem("sodium.showNames") === "1";
     iconSize = parseInt(localStorage.getItem("sodium.iconSize") || "48", 10) || 48;
     applyIconSize();
+    theme = localStorage.getItem("sodium.theme") || "obsidian";
+    if (theme !== "glass") theme = "obsidian";
+    applyTheme();
     try { zoomByService = JSON.parse(localStorage.getItem("sodium.zoomByService") || "{}"); } catch { zoomByService = {}; }
     el("showNamesToggle").checked = showNames;
+    el("themeSel").value = theme;
   } catch { applyingConfig = false; }
 }

@@ -164,7 +164,7 @@ System prompt digenerate dinamis setiap task:
 Kamu adalah asisten pengelola toko online di dalam aplikasi Sodium.
 Layanan yang tersedia saat ini:
 - shopee-seller-1 (Shopee Seller - "Toko Sepatu Agung")
-- shopee-seller-2 (Shopee Seller - "Toko Tas Agung")  
+- shopee-seller-2 (Shopee Seller - "Toko Tas Agung")
 - tokopedia-1 (Tokopedia Seller - "Agung Official")
 
 Kamu bisa mengeksekusi tool browser di layanan-layanan di atas.
@@ -429,7 +429,7 @@ Telegram:
   ⚠️ *Konfirmasi diperlukan*
   Agent ingin mengirim pesan ke pembeli Budi:
   _"Halo kak, pesanan sedang diproses ya 😊"_
-  
+
   Balas *YA* untuk melanjutkan atau *TIDAK* untuk membatalkan.
   (Kadaluarsa dalam 60 detik)
 ```

@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tauri::webview::{
-    DownloadEvent, NewWindowResponse, PermissionKind, PermissionResponse, WebviewBuilder,
+    DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
+    WebviewBuilder,
 };
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 
@@ -193,29 +194,39 @@ struct AppState {
     /// move/resize events arms one worker thread, not one thread
     /// per event. Same pattern as notif_save_worker.
     gate_check_worker: std::sync::atomic::AtomicBool,
-    /// Sodium AI Agent (v0.17.0): Telegram bot + panel chat state.
+    /// Sodium AI Agent: Telegram bot + panel chat state.
     agent: Mutex<agent::AgentState>,
-    /// Serialises service webview creation/eviction from background agent callers.
-    service_lifecycle: Mutex<()>,
-
-    /// True while service webviews are hidden because a UI panel
-    /// is open (see set_services_visible). The layout pass reads
-    /// it so a resize or split change mid-panel cannot flash the
-    /// services back over the panel.
+    /// True while service webviews are hidden because the app
+    /// is locked (see set_services_visible). The layout pass
+    /// reads it so a resize or split change while locked
+    /// cannot flash the services back over the lock screen.
+    /// Modal panels do NOT hide anymore (v0.19.2): they park
+    /// the panes, see services_parked. The link popup keeps
+    /// its own link_open hide.
     services_hidden: Mutex<bool>,
-    /// Whether a right-side drawer is open (v0.11.1 as
-    /// inbox_open; generalized in v0.14.0 when the downloads
-    /// drawer joined the notification drawer). In single mode
-    /// the layout shrinks the active service by the drawer's
-    /// width, so the drawer PUSHES the service instead of
-    /// covering it; in split mode the layout parks the
-    /// companion instead, so the drawer overlays the right pane
-    /// without touching the pane geometry. Set only through
-    /// set_drawer_open; the UI calls it on every drawer open /
-    /// close path (the shared panel machinery included) and
-    /// once with `false` at startup, so the flag cannot outlive
-    /// a drawer — a UI reload resets it. One flag for both
-    /// drawers: the panel machinery never shows two at once.
+    /// True while a modal panel owns the screen (v0.19.2,
+    /// see set_services_parked). The panes park off-screen
+    /// still shown at their final size, geometry frozen, so
+    /// closing the modal is a pure move back: no black first
+    /// frame from a hide/show cycle and no page reflow in
+    /// front of the user. Parked background services are not
+    /// touched at all, so their pages keep running exactly
+    /// as park_webview intends. Hide (lock, popup) wins over
+    /// park whenever both are set.
+    services_parked: Mutex<bool>,
+    /// Whether the right-side drawer strip is occupied
+    /// (v0.11.1 as inbox_open; generalized in v0.14.0 when the
+    /// downloads drawer joined the notification drawer; the
+    /// pinned notification panel joined in v0.19.0). The layout
+    /// shrinks the active service by the drawer's width, so the
+    /// drawer PUSHES the service instead of covering it; in
+    /// split mode both panes share the width that remains, so
+    /// a pinned drawer never parks the companion. Set only
+    /// through set_drawer_open; the UI's drawer state machine
+    /// calls it whenever the strip is taken or freed, and once
+    /// with `false` at startup, so the flag cannot outlive a
+    /// drawer — a UI reload resets it. One flag for both
+    /// drawers: the UI never shows two at once.
     drawer_open: Mutex<bool>,
     /// True while a divider drag session is polling the cursor.
     split_dragging: std::sync::atomic::AtomicBool,
@@ -291,6 +302,13 @@ struct AppState {
     /// create_service_webview, clear_*_state) must NEVER take
     /// this lock: they run under it.
     lifecycle: Mutex<()>,
+    /// Config-write serialization (S27, v0.17.2): save_config
+    /// (the UI mirror) and write_lock_store (the lock store)
+    /// both write config.json through the same
+    /// config.json.tmp — this lock makes the write-rename
+    /// atomic across the two paths. Held only around file IO,
+    /// never across an .await (both callers are sync).
+    config_lock: Mutex<()>,
     /// Profile generation per service id (v0.16.3): bumped by
     /// create_service_webview BEFORE the profile folder is
     /// (re)created. close_service's background profile-delete
@@ -301,6 +319,72 @@ struct AppState {
     /// to a live new incarnation whose session must not be
     /// deleted under it.
     profile_gen: Mutex<HashMap<String, u64>>,
+    /// Labels of service webviews whose crash/nav watchers
+    /// (ProcessFailed + HistoryChanged + SourceChanged,
+    /// v0.18.3) are registered or claimed — the same
+    /// exactly-once claim discipline as bridge_attached.
+    /// Cleared with the rest of the per-webview state in
+    /// clear_crash_state, so a re-created webview is watched
+    /// again.
+    watchers_attached: Mutex<HashSet<String>>,
+    /// Labels of services currently marked crashed (v0.18.3):
+    /// their one automatic recovery is spent (or the renderer
+    /// is unresponsive), so layout_services parks the native
+    /// webview and the UI shows its recovery panel / rail
+    /// marker instead. The UI learns through "service-crashed"
+    /// and "service-recovered".
+    crashed: Mutex<HashSet<String>>,
+    /// Per-service crash bookkeeping by id (v0.18.3): the
+    /// one-automatic-recovery budget and the unresponsive
+    /// event counter. See CrashState.
+    crash_state: Mutex<HashMap<String, CrashState>>,
+    /// Last URL each service webview was created with, by id
+    /// (v0.18.3). Browser-process crash recovery and the
+    /// manual reload recreate the webview from this without
+    /// a UI round trip; the profile folder is the same, so
+    /// the session survives. Removed only when the service
+    /// itself is deleted (close_service).
+    service_urls: Mutex<HashMap<String, String>>,
+    /// Loading-bar state per service id (and "link-popup"),
+    /// v0.19.1: the last WebView2 navigation stage Rust
+    /// observed, keyed by service id. The UI paints its 3px
+    /// bar only from "load-state" events derived from this
+    /// map, never from clicks, so SPA route changes stay
+    /// dark. Entries die with their webview (clear_load_state
+    /// on every destroy path); the incarnation inside each
+    /// entry keeps events from a destroyed webview from
+    /// reviving the state of its same-id replacement.
+    load_states: Mutex<HashMap<String, LoadState>>,
+    /// Mint for load-state incarnations: one per created
+    /// service/popup webview, captured by its watchers.
+    load_seq: std::sync::atomic::AtomicU64,
+    /// Whether the single load-state tick worker (download
+    /// correlation + expiry, see schedule_load_tick) is
+    /// already running. Same one-worker pattern as the gate
+    /// and notification-persist workers.
+    load_tick_worker: std::sync::atomic::AtomicBool,
+    /// Per-handler watcher claims ("<label>#<handler>"),
+    /// v0.19.1: watchers_attached alone released its claim
+    /// when ANY registration failed, and the retry then
+    /// re-registered the handlers that had already
+    /// succeeded, doubling their events. Each handler now
+    /// claims its own slot before queueing and keeps it
+    /// until the webview is destroyed, so a retry only
+    /// registers what is actually missing.
+    watcher_claims: Mutex<HashSet<String>>,
+    /// Labels layout_services last left visible in a pane
+    /// (v0.19.1 geometry): the deterministic layout order
+    /// needs to tell the outgoing service (park it after
+    /// the target is final) from one that was already
+    /// parked (resize it off-screen first). Updated by
+    /// every layout pass; empty while services are blocked
+    /// behind a panel, popup, or the lock.
+    layout_visible: Mutex<HashSet<String>>,
+    /// Last bounds layout_services applied per service
+    /// label (v0.19.1): lets the split-swap order shrink
+    /// the pane that is getting narrower before widening
+    /// the other, instead of guessing from roles.
+    layout_rects: Mutex<HashMap<String, PaneRect>>,
 }
 
 /// The YouTube adblock script bundled with the app: the fallback
@@ -326,6 +410,525 @@ const BRIDGE_SCRIPT: &str = include_str!("../../bridge/bridge.js");
 struct BridgeContact {
     count: u64,
     last_ms: u64,
+}
+
+/// Per-service crash bookkeeping (v0.18.3). The budget is one
+/// automatic recovery: a second failure while it is spent
+/// marks the service crashed and hands over to the recovery
+/// panel instead of reload-looping a broken page. The budget
+/// refills after the page proves itself alive again (bridge
+/// hello) and a quiet minute has passed since the recovery,
+/// or at once on a manual reload.
+#[derive(Clone, Default)]
+struct CrashState {
+    auto_used: bool,
+    last_recovery_ms: u64,
+    unresponsive_count: u32,
+    last_unresponsive_ms: u64,
+    unresponsive_marked: bool,
+}
+
+/// One navigation stage for the loading bar (v0.19.1),
+/// mapped one-to-one from WebView2 events: Starting is
+/// NavigationStarting (or the pre-creation initial state),
+/// Content is ContentLoading, Dom is DOMContentLoaded, and
+/// Done/Failed are NavigationCompleted with IsSuccess
+/// true/false. Idle only ever travels to the UI as the
+/// "your state is gone" signal; it is never stored as a
+/// live stage. Expired is the 90-second safety stop: the
+/// bar fades without claiming the page finished.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LoadPhase {
+    Idle,
+    Starting,
+    Content,
+    Dom,
+    Done,
+    Failed,
+    Expired,
+}
+
+impl LoadPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            LoadPhase::Idle => "idle",
+            LoadPhase::Starting => "starting",
+            LoadPhase::Content => "content",
+            LoadPhase::Dom => "dom",
+            LoadPhase::Done => "done",
+            LoadPhase::Failed => "failed",
+            LoadPhase::Expired => "expired",
+        }
+    }
+    fn is_active(self) -> bool {
+        matches!(self, LoadPhase::Starting | LoadPhase::Content | LoadPhase::Dom)
+    }
+    fn rank(self) -> u8 {
+        match self {
+            LoadPhase::Idle => 0,
+            LoadPhase::Starting => 1,
+            LoadPhase::Content => 2,
+            LoadPhase::Dom => 3,
+            LoadPhase::Done | LoadPhase::Failed | LoadPhase::Expired => 4,
+        }
+    }
+}
+
+/// Loading-bar bookkeeping for one webview (v0.19.1).
+/// navigation_id is None only for the initial state made
+/// before add_child, whose NavigationStarting the watcher
+/// may have missed; the first stage event then adopts its
+/// id. uri is kept only to correlate a DownloadStarting
+/// that replaced the navigation (it carries no
+/// NavigationId). incarnation names the webview instance
+/// this state belongs to.
+#[derive(Clone, Debug)]
+struct LoadState {
+    phase: LoadPhase,
+    navigation_id: Option<u64>,
+    started_ms: u64,
+    last_event_ms: u64,
+    uri: String,
+    incarnation: u64,
+    download_candidate_since: Option<u64>,
+}
+
+impl LoadState {
+    fn initial(incarnation: u64, uri: &str, now_ms: u64) -> Self {
+        LoadState {
+            phase: LoadPhase::Starting,
+            navigation_id: None,
+            started_ms: now_ms,
+            last_event_ms: now_ms,
+            uri: uri.to_string(),
+            incarnation,
+            download_candidate_since: None,
+        }
+    }
+}
+
+/// One observed navigation fact, fed to load_transition.
+/// Kept as data (not COM args) so the transition rules are
+/// unit-tested without a webview.
+#[derive(Clone, Debug)]
+enum LoadEvent {
+    Starting { navigation_id: u64, uri: String, redirected: bool },
+    Content { navigation_id: u64 },
+    Dom { navigation_id: u64 },
+    Completed { navigation_id: u64, success: bool },
+    /// Tauri builder on_page_load Started (ContentLoading
+    /// underneath): only lifts an initial state that has
+    /// no NavigationId yet.
+    PageStarted,
+    /// Tauri builder on_page_load Finished: only closes an
+    /// initial state that has no NavigationId yet.
+    PageFinished,
+    /// A download started in this webview. Correlated by
+    /// URI + time because DownloadStarting has no
+    /// NavigationId.
+    Download { uri: String },
+}
+
+/// How long a download candidate waits for ContentLoading
+/// before the navigation is treated as a download that
+/// never became a document (v0.19.1 analysis value).
+const LOAD_DOWNLOAD_WAIT_MS: u64 = 700;
+/// Safety expiry for a navigation with no terminal event:
+/// the bar fades as Expired, never as Done.
+const LOAD_EXPIRE_MS: u64 = 90_000;
+
+/// Apply one navigation fact to a load state. Returns true
+/// when the state changed enough to report to the UI.
+/// Rules (v0.19.1 analysis): a redirect keeps the same
+/// NavigationId and never restarts the bar or its clock;
+/// stage events only count for the active NavigationId
+/// (or adopt into an initial state that has none); phases
+/// never move backward inside one navigation; a download
+/// only becomes a candidate while still Starting with a
+/// matching URI.
+fn load_transition(state: &mut LoadState, event: &LoadEvent, now_ms: u64) -> bool {
+    match event {
+        LoadEvent::Starting { navigation_id, uri, redirected } => {
+            if state.phase.is_active() && state.navigation_id == Some(*navigation_id) {
+                // Redirect (or a duplicate report) inside
+                // the same navigation: keep the clock, just
+                // follow the URI for download correlation.
+                state.uri = uri.clone();
+                state.last_event_ms = now_ms;
+                return false;
+            }
+            if state.phase.is_active()
+                && state.navigation_id.is_none()
+                && (*redirected || state.uri == *uri)
+            {
+                // The initial navigation, finally observed:
+                // adopt its id without restarting the clock
+                // the user has already been waiting on.
+                state.navigation_id = Some(*navigation_id);
+                state.uri = uri.clone();
+                state.last_event_ms = now_ms;
+                return false;
+            }
+            *state = LoadState {
+                phase: LoadPhase::Starting,
+                navigation_id: Some(*navigation_id),
+                started_ms: now_ms,
+                last_event_ms: now_ms,
+                uri: uri.clone(),
+                incarnation: state.incarnation,
+                download_candidate_since: None,
+            };
+            true
+        }
+        LoadEvent::Content { navigation_id } => {
+            load_stage(state, *navigation_id, LoadPhase::Content, now_ms)
+        }
+        LoadEvent::Dom { navigation_id } => {
+            load_stage(state, *navigation_id, LoadPhase::Dom, now_ms)
+        }
+        LoadEvent::Completed { navigation_id, success } => {
+            if !state.phase.is_active() {
+                return false;
+            }
+            if let Some(active) = state.navigation_id {
+                if active != *navigation_id {
+                    return false; // a stale navigation finished
+                }
+            } else {
+                state.navigation_id = Some(*navigation_id);
+            }
+            state.phase = if *success { LoadPhase::Done } else { LoadPhase::Failed };
+            state.last_event_ms = now_ms;
+            state.download_candidate_since = None;
+            true
+        }
+        LoadEvent::PageStarted => {
+            if state.phase == LoadPhase::Starting && state.navigation_id.is_none() {
+                state.phase = LoadPhase::Content;
+                state.last_event_ms = now_ms;
+                true
+            } else {
+                false
+            }
+        }
+        LoadEvent::PageFinished => {
+            if state.phase.is_active() && state.navigation_id.is_none() {
+                state.phase = LoadPhase::Done;
+                state.last_event_ms = now_ms;
+                state.download_candidate_since = None;
+                true
+            } else {
+                false
+            }
+        }
+        LoadEvent::Download { uri } => {
+            if state.phase == LoadPhase::Starting
+                && !uri.is_empty()
+                && state.uri == *uri
+                && state.download_candidate_since.is_none()
+            {
+                state.download_candidate_since = Some(now_ms);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Shared Content/Dom stage rule: matching NavigationId
+/// (or adoption into an id-less initial state), forward
+/// only, and any real document stage cancels a download
+/// candidate.
+fn load_stage(state: &mut LoadState, navigation_id: u64, phase: LoadPhase, now_ms: u64) -> bool {
+    if !state.phase.is_active() {
+        return false;
+    }
+    if let Some(active) = state.navigation_id {
+        if active != navigation_id {
+            return false;
+        }
+    } else {
+        state.navigation_id = Some(navigation_id);
+    }
+    state.download_candidate_since = None;
+    state.last_event_ms = now_ms;
+    if phase.rank() > state.phase.rank() {
+        state.phase = phase;
+        true
+    } else {
+        false
+    }
+}
+
+/// Time-driven load-state rules, run by the tick worker:
+/// a download candidate with no ContentLoading for
+/// LOAD_DOWNLOAD_WAIT_MS closes as Done (the download has
+/// its own drawer; no document is coming), and a
+/// navigation with no terminal event for LOAD_EXPIRE_MS
+/// expires instead of hanging forever. Returns true when
+/// the state changed.
+fn load_tick(state: &mut LoadState, now_ms: u64) -> bool {
+    if !state.phase.is_active() {
+        return false;
+    }
+    if let Some(since) = state.download_candidate_since {
+        if state.phase == LoadPhase::Starting
+            && now_ms.saturating_sub(since) >= LOAD_DOWNLOAD_WAIT_MS
+        {
+            state.phase = LoadPhase::Done;
+            state.last_event_ms = now_ms;
+            state.download_candidate_since = None;
+            return true;
+        }
+    }
+    if now_ms.saturating_sub(state.started_ms) >= LOAD_EXPIRE_MS {
+        state.phase = LoadPhase::Expired;
+        state.last_event_ms = now_ms;
+        state.download_candidate_since = None;
+        return true;
+    }
+    false
+}
+
+/// The "load-state" event payload. started_ms is Rust's
+/// clock; the UI compares it with Date.now() on the same
+/// machine for its anti-flicker and pulse timing.
+#[derive(Clone, serde::Serialize)]
+struct LoadStateEvent {
+    id: String,
+    phase: String,
+    navigation_id: Option<u64>,
+    started_ms: u64,
+    incarnation: u64,
+}
+
+fn emit_load_state(app: &tauri::AppHandle, id: &str, state: &LoadState) {
+    let _ = app.emit_to(
+        UI_LABEL,
+        "load-state",
+        LoadStateEvent {
+            id: id.to_string(),
+            phase: state.phase.as_str().to_string(),
+            navigation_id: state.navigation_id,
+            started_ms: state.started_ms,
+            incarnation: state.incarnation,
+        },
+    );
+}
+
+/// Feed one navigation fact into the stored state for `id`
+/// and report it when it changed. Events carrying an
+/// incarnation that no longer owns the state (a destroyed
+/// webview reporting late) are dropped.
+fn apply_load_event(
+    app: &tauri::AppHandle,
+    id: &str,
+    incarnation: u64,
+    event: LoadEvent,
+) {
+    let state = app.state::<AppState>();
+    let changed = {
+        let mut map = state.load_states.lock().unwrap();
+        match map.get_mut(id) {
+            Some(entry) if entry.incarnation == incarnation => {
+                if load_transition(entry, &event, unix_ms()) {
+                    Some(entry.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    if let Some(entry) = changed {
+        emit_load_state(app, id, &entry);
+        if entry.phase.is_active() {
+            schedule_load_tick(app);
+        }
+    }
+}
+
+/// Mint a fresh incarnation and store the initial
+/// (pre-add_child) load state for a webview about to be
+/// created, reporting it so the bar can appear as soon as
+/// the pane does. Returns the incarnation its watchers
+/// must capture. A failed creation must call
+/// clear_load_state with this incarnation.
+fn begin_load_state(app: &tauri::AppHandle, state: &AppState, id: &str, uri: &str) -> u64 {
+    let incarnation = state
+        .load_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    let entry = LoadState::initial(incarnation, uri, unix_ms());
+    state
+        .load_states
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), entry.clone());
+    emit_load_state(app, id, &entry);
+    schedule_load_tick(app);
+    incarnation
+}
+
+/// The incarnation currently owning `id`'s load state, if
+/// any. Popup re-navigation reuses the live webview, so it
+/// reuses the incarnation its watchers captured.
+fn load_incarnation(state: &AppState, id: &str) -> Option<u64> {
+    state
+        .load_states
+        .lock()
+        .unwrap()
+        .get(id)
+        .map(|entry| entry.incarnation)
+}
+
+/// Restart the load state for a webview that already
+/// exists (popup re-navigation): same incarnation, fresh
+/// initial state, so the bar covers the wait even if the
+/// watcher's NavigationStarting is the only event that
+/// follows. Mints an incarnation when none exists yet.
+fn restart_load_state(app: &tauri::AppHandle, state: &AppState, id: &str, uri: &str) -> u64 {
+    match load_incarnation(state, id) {
+        Some(incarnation) => {
+            let entry = LoadState::initial(incarnation, uri, unix_ms());
+            state
+                .load_states
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), entry.clone());
+            emit_load_state(app, id, &entry);
+            schedule_load_tick(app);
+            incarnation
+        }
+        None => begin_load_state(app, state, id, uri),
+    }
+}
+
+/// Drop one webview's load state and tell the UI to forget
+/// it. With `incarnation`, only the state that incarnation
+/// owns is dropped, so cleaning up a failed creation can
+/// never erase a replacement's state.
+fn clear_load_state(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
+    incarnation: Option<u64>,
+) {
+    let removed = {
+        let mut map = state.load_states.lock().unwrap();
+        match map.get(id) {
+            Some(entry) if incarnation.is_none() || incarnation == Some(entry.incarnation) => {
+                map.remove(id)
+            }
+            _ => None,
+        }
+    };
+    if let Some(entry) = removed {
+        let _ = app.emit_to(
+            UI_LABEL,
+            "load-state",
+            LoadStateEvent {
+                id: id.to_string(),
+                phase: LoadPhase::Idle.as_str().to_string(),
+                navigation_id: None,
+                started_ms: entry.started_ms,
+                incarnation: entry.incarnation,
+            },
+        );
+    }
+}
+
+/// One tick worker for every load state (v0.19.1): wakes
+/// four times a second while any navigation is active,
+/// applies the download-candidate and expiry rules, and
+/// stops when nothing is active. Armed by begin/restart/
+/// apply whenever an active state appears; the worker
+/// flag makes arming idempotent.
+fn schedule_load_tick(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if state
+        .load_tick_worker
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let state = handle.state::<AppState>();
+        let now = unix_ms();
+        let (changed, any_active) = {
+            let mut map = state.load_states.lock().unwrap();
+            let mut changed = Vec::new();
+            let mut any_active = false;
+            for (id, entry) in map.iter_mut() {
+                if load_tick(entry, now) {
+                    changed.push((id.clone(), entry.clone()));
+                }
+                if entry.phase.is_active() {
+                    any_active = true;
+                }
+            }
+            (changed, any_active)
+        };
+        for (id, entry) in &changed {
+            emit_load_state(&handle, id, entry);
+        }
+        if !any_active {
+            state
+                .load_tick_worker
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            // A navigation may have started between the
+            // check and releasing the flag; re-arm if so.
+            let still_active = state
+                .load_states
+                .lock()
+                .unwrap()
+                .values()
+                .any(|entry| entry.phase.is_active());
+            if still_active {
+                schedule_load_tick(&handle);
+            }
+            return;
+        }
+    });
+}
+
+/// What a ProcessFailed kind asks Sodium to do (v0.18.3),
+/// following Microsoft's per-kind guidance: a dead main-frame
+/// renderer reloads, a dead browser process forces a webview
+/// re-creation (Reload cannot help a closed webview), an
+/// unresponsive renderer earns the user a wait/reload choice,
+/// and supporting-process exits are WebView2's own business
+/// (it recreates them) — recorded nowhere, no UI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CrashAction {
+    Reload,
+    Recreate,
+    Unresponsive,
+    Ignore,
+}
+
+/// Map a COREWEBVIEW2_PROCESS_FAILED_KIND value to its action.
+/// The integers are the locked binding's constants
+/// (webview2-com-sys 0.39.1): 0 browser, 1 render, 2 render
+/// unresponsive, 3 frame render, 4 utility, 5 sandbox helper,
+/// 6 GPU, 7/8 PPAPI, 9 unknown.
+fn crash_action(kind: i32) -> CrashAction {
+    match kind {
+        0 => CrashAction::Recreate,
+        1 => CrashAction::Reload,
+        2 => CrashAction::Unresponsive,
+        _ => CrashAction::Ignore,
+    }
+}
+
+/// Unresponsive events repeat every few seconds while the
+/// renderer hangs; the choice panel appears from the second
+/// event, so a single long script does not flash it.
+fn unresponsive_should_mark(count: u32) -> bool {
+    count >= 2
 }
 
 /// One live WebView2 download operation, wrapped so it can
@@ -493,6 +1096,208 @@ fn clamp_split_ratio(ratio: f64, content_w: f64) -> f64 {
     main / avail
 }
 
+/// Pane widths for split view when a right-side drawer may be
+/// occupying its strip (v0.19.0): the drawer width comes off
+/// the content width BEFORE the ratio is applied and clamped,
+/// so both panes shrink and the companion stays visible beside
+/// a pinned notification panel instead of being parked under
+/// it. Pure, so the geometry is unit-tested below; the UI
+/// mirrors it in splitMainW().
+fn split_pane_widths(content_w: f64, drawer_w: f64, ratio: f64) -> (f64, f64) {
+    let split_w = (content_w - drawer_w).max(0.0);
+    let avail = (split_w - DIVIDER_W).max(0.0);
+    let main_w = avail * clamp_split_ratio(ratio, split_w);
+    (main_w, (avail - main_w).max(0.0))
+}
+
+/// One service pane's final logical rect (v0.19.1 geometry).
+/// Plain data so the layout order and the parked size are
+/// unit-tested without a window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PaneRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl PaneRect {
+    fn pos(&self) -> LogicalPosition<f64> {
+        LogicalPosition::new(self.x, self.y)
+    }
+    fn size(&self) -> LogicalSize<f64> {
+        LogicalSize::new(self.w, self.h)
+    }
+}
+
+/// Whether the modal park is the layout's governing state
+/// (v0.19.2): a modal is up, but neither the lock screen nor
+/// the link popup is hiding the services. Hide always wins
+/// over park, so locking from under a modal, or a popup
+/// opening over one, still hides everything.
+fn modal_park_active(services_hidden: bool, link_open: bool, services_parked: bool) -> bool {
+    services_parked && !services_hidden && !link_open
+}
+
+/// A pane's rect while a modal owns the screen (v0.19.2):
+/// parked off-screen at its OWN final size, never resized.
+/// The companion keeps its narrower rect, so returning from
+/// the modal is a pure move for both panes and neither page
+/// reflows. Outside the modal the rect passes through.
+fn pane_rect_for(rect: PaneRect, park_blocked: bool) -> PaneRect {
+    if park_blocked {
+        PaneRect { x: PARK_POS, y: PARK_POS, w: rect.w, h: rect.h }
+    } else {
+        rect
+    }
+}
+
+/// The main pane's final size for the current mode: split
+/// main width, single mode shrunk by an open drawer, or the
+/// full content area. This is also the PARKED size
+/// (v0.19.1): a parked webview keeps exactly the size it
+/// will have when it becomes the main pane, so switching
+/// to it is a pure move with no resize and no reflow in
+/// front of the user. The price, accepted by Agung, is
+/// that background pages see the narrower viewport while
+/// a drawer or split is open; they stay shown off-screen,
+/// so sessions, badges, and notifications keep running.
+fn main_pane_size(
+    content: LogicalSize<f64>,
+    split: bool,
+    drawer_w: f64,
+    ratio: f64,
+) -> LogicalSize<f64> {
+    if split {
+        let (main_w, _) = split_pane_widths(content.width, drawer_w, ratio);
+        LogicalSize::new(main_w, content.height)
+    } else {
+        LogicalSize::new((content.width - drawer_w).max(0.0), content.height)
+    }
+}
+
+/// The companion pane's final rect: right of the divider,
+/// below the companion header strip, drawer-aware through
+/// split_pane_widths like the main pane.
+fn companion_rect(
+    cpos: LogicalPosition<f64>,
+    content: LogicalSize<f64>,
+    drawer_w: f64,
+    ratio: f64,
+) -> PaneRect {
+    let (main_w, companion_w) = split_pane_widths(content.width, drawer_w, ratio);
+    PaneRect {
+        x: cpos.x + main_w + DIVIDER_W,
+        y: cpos.y + COMPANION_STRIP_H,
+        w: companion_w,
+        h: (content.height - COMPANION_STRIP_H).max(100.0),
+    }
+}
+
+/// Which role a not-yet-created webview will take, so it
+/// can be created parked at that role's final size and
+/// zoom before it ever enters the screen (v0.19.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InitialRole {
+    Main,
+    Companion,
+    Parked,
+}
+
+/// Final size for a webview about to be created in `role`,
+/// from the window's current geometry and the live split /
+/// drawer state. Parked and Main share the main-pane size
+/// by design (see main_pane_size).
+fn initial_service_size(
+    state: &AppState,
+    window: &tauri::Window,
+    role: InitialRole,
+) -> LogicalSize<f64> {
+    let (cpos, csize) = service_bounds(window);
+    let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
+    let drawer_w = if *state.drawer_open.lock().unwrap() {
+        drawer_width(window)
+    } else {
+        0.0
+    };
+    let ratio = *state.split_ratio.lock().unwrap();
+    match role {
+        InitialRole::Companion if split => {
+            companion_rect(cpos, csize, drawer_w, ratio).size()
+        }
+        _ => main_pane_size(csize, split, drawer_w, ratio),
+    }
+}
+
+/// Apply position and size as ONE bounds change (v0.19.1).
+/// The old set_position-then-set_size pair gave the
+/// compositor a frame with the new position at the old
+/// size (or the reverse), which read as the page jumping
+/// or ghosting during a switch.
+fn set_bounds_logical(wv: &tauri::Webview, pos: LogicalPosition<f64>, size: LogicalSize<f64>) {
+    let _ = wv.set_bounds(tauri::Rect {
+        position: tauri::Position::Logical(pos),
+        size: tauri::Size::Logical(size),
+    });
+}
+
+/// Deterministic layout order (v0.19.1). `desired` is the
+/// panes that should be visible (label, final rect);
+/// `parked` is every other service label; `was_visible`
+/// and `last_rects` are what the previous pass applied.
+/// Returns (parked_first, panes, parked_last):
+/// - parked_first: already off-screen, resized to the
+///   parked size where nobody can see it;
+/// - panes: newly appearing panes first (they cover the
+///   outgoing service instead of leaving a blank), then
+///   panes that stay visible, narrower-first so a split
+///   swap shrinks before it widens;
+/// - parked_last: the outgoing service, parked only after
+///   its replacement is final, so there is never an empty
+///   frame between the two.
+/// Every list is sorted by label where the order does not
+/// otherwise matter: HashMap iteration order must never
+/// decide what the user sees.
+fn layout_order(
+    desired: &[(String, PaneRect)],
+    parked: &[String],
+    was_visible: &HashSet<String>,
+    last_rects: &HashMap<String, PaneRect>,
+) -> (Vec<String>, Vec<(String, PaneRect)>, Vec<String>) {
+    let mut parked_first: Vec<String> = parked
+        .iter()
+        .filter(|label| !was_visible.contains(*label))
+        .cloned()
+        .collect();
+    parked_first.sort();
+    let mut parked_last: Vec<String> = parked
+        .iter()
+        .filter(|label| was_visible.contains(*label))
+        .cloned()
+        .collect();
+    parked_last.sort();
+    let mut panes: Vec<(String, PaneRect)> = desired.to_vec();
+    panes.sort_by(|a, b| {
+        let a_new = !was_visible.contains(&a.0);
+        let b_new = !was_visible.contains(&b.0);
+        // New panes first.
+        match b_new.cmp(&a_new) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+        // Then the pane whose width shrinks most (split
+        // swap), so the widening pane never covers a
+        // companion that has not moved yet.
+        let a_delta = a.1.w - last_rects.get(&a.0).map(|r| r.w).unwrap_or(a.1.w);
+        let b_delta = b.1.w - last_rects.get(&b.0).map(|r| r.w).unwrap_or(b.1.w);
+        a_delta
+            .partial_cmp(&b_delta)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    (parked_first, panes, parked_last)
+}
+
 /// Width of a right-side drawer (v0.11.1 for the
 /// notification drawer; shared with the downloads drawer
 /// since v0.14.0): mirrors the CSS `min(380px, 100vw -
@@ -508,6 +1313,55 @@ fn drawer_width(window: &tauri::Window) -> f64 {
         .max(0.0)
 }
 
+/// A logical inner size below this is not a real window: it is
+/// the transient size Windows reports while a window is being
+/// minimized, restored, or moved between monitors (v0.18.0 —
+/// the shrunken-webview bug: a layout pass applied at such a
+/// size froze the service at the 100x100 service_bounds floor
+/// and the UI at a postage stamp, until the next healthy
+/// Resized repaired it). A healthy Sodium window is never
+/// below its 900x600 minimum, so 200 is far below any real
+/// size and far above the transient ones.
+const MIN_HEALTHY_SIZE: f64 = 200.0;
+
+/// True while the window cannot be laid out: minimized, or
+/// reporting a degenerate inner size. Callers skip the layout
+/// pass whole and wait for the next healthy size instead of
+/// applying a bogus one.
+fn layout_is_degenerate(window: &tauri::Window) -> bool {
+    if window.is_minimized().unwrap_or(false) {
+        return true;
+    }
+    let size = logical_inner_size(window);
+    size.width < MIN_HEALTHY_SIZE || size.height < MIN_HEALTHY_SIZE
+}
+
+/// The one layout pass for the whole window (v0.18.0): the UI
+/// webview to the full window, and the service webviews — plus
+/// the link popup, which shares their drawer-aware bounds —
+/// through layout_services. Skipped whole while the size is
+/// degenerate (see layout_is_degenerate). Runs on Resized and
+/// on focus regain, so a restore that first reports a tiny size
+/// and only later the real one can no longer strand the
+/// webviews small.
+fn apply_window_layout(app: &tauri::AppHandle, window: &tauri::Window) {
+    if layout_is_degenerate(window) {
+        return;
+    }
+    let (ui_pos, ui_size) = full_bounds(window);
+    if let Some(wv) = app.get_webview(UI_LABEL) {
+        set_bounds_logical(&wv, ui_pos, ui_size);
+    }
+    // Service webviews follow the one layout pass:
+    // the active service (and a split companion) get
+    // their new bounds, parked ones just track the
+    // new full size so they are already correct when
+    // activated.
+    let state = app.state::<AppState>();
+    layout_services(app, &state, window);
+    schedule_gate_check(app);
+}
+
 /// The one layout pass for service webviews: who sits where.
 /// Single mode: the active service fills the content area. Split
 /// mode (on + gate passing): the active service is the main
@@ -518,85 +1372,162 @@ fn drawer_width(window: &tauri::Window) -> f64 {
 /// the UI's companion header strip (v0.9.1, COMPANION_STRIP_H);
 /// while the UI is re-picking a companion (companion_picking)
 /// the current one is parked like any inactive service.
-/// While a right-side drawer is open (v0.11.1, drawer_open)
-/// the single-mode active service shrinks by the drawer's
-/// width (the drawer pushes it), and in split mode the
-/// companion is parked like a re-pick, so the drawer overlays
-/// the right pane with the pane geometry untouched.
-/// Everything else is parked off-screen at full content size. While a UI panel or the link
-/// popup owns the screen (services_hidden / link_open) nothing
-/// is shown, but positions are still updated so the restore is
-/// exact.
+/// While the right-side drawer strip is occupied (v0.11.1,
+/// drawer_open) the single-mode active service shrinks by the
+/// drawer's width (the drawer pushes it); in split mode the
+/// drawer width comes off the content width before the ratio
+/// is applied (v0.19.0), so both panes shrink and the
+/// companion stays visible beside a pinned drawer.
+/// Everything else is parked off-screen at the main-pane size (v0.19.1). While the lock screen or the
+/// link popup owns the screen (services_hidden / link_open)
+/// nothing is shown, but positions are still updated so the
+/// restore is exact. While a modal panel owns the screen
+/// (services_parked, v0.19.2) the panes park off-screen still
+/// shown at their final size and background services stay
+/// parked shown untouched, so the modal closing is a pure
+/// move back with no black frame and no reflow. The link popup itself is sized here too (v0.18.2):
+/// it is a native webview above the UI webview, so while a
+/// drawer is open it shrinks by the drawer's width like the
+/// active service, or it would cover the drawer. Only its
+/// bounds are set here — never hidden or shown; link_open
+/// owns its visibility.
 fn layout_services(app: &tauri::AppHandle, state: &AppState, window: &tauri::Window) {
+    // v0.18.0: never lay out at a degenerate size — this
+    // function is also reached from refresh_split_gate (the
+    // gate flips when a window shrinks) and from switches,
+    // so the guard lives here as well as in
+    // apply_window_layout. A skipped pass keeps the last
+    // good bounds until a healthy size arrives.
+    if layout_is_degenerate(window) {
+        return;
+    }
     let (cpos, csize) = service_bounds(window);
     let active = state.active.lock().unwrap().clone();
     let companion = state.companion.lock().unwrap().clone();
     let split = *state.split_mode.lock().unwrap() && *state.gate_ok.lock().unwrap();
     let picking = *state.companion_picking.lock().unwrap();
     let drawer = *state.drawer_open.lock().unwrap();
-    let blocked = *state.services_hidden.lock().unwrap() || *state.link_open.lock().unwrap();
-    let avail = csize.width - DIVIDER_W;
-    let main_w = avail * clamp_split_ratio(*state.split_ratio.lock().unwrap(), csize.width);
-    for wv in app.webviews().values() {
-        let label = wv.label();
-        if !label.starts_with("service-") {
-            continue;
+    let services_hidden = *state.services_hidden.lock().unwrap();
+    let link_open = *state.link_open.lock().unwrap();
+    let blocked = services_hidden || link_open;
+    let park_blocked = modal_park_active(
+        services_hidden,
+        link_open,
+        *state.services_parked.lock().unwrap(),
+    );
+    // Crashed services (v0.18.3) park like inactive ones,
+    // whatever slot they hold: the UI's recovery panel owns
+    // their pane until a reload succeeds.
+    let crashed = state.crashed.lock().unwrap().clone();
+    let drawer_w = if drawer { drawer_width(window) } else { 0.0 };
+    let ratio = *state.split_ratio.lock().unwrap();
+    // The link popup is sized here, in the same pass the
+    // drawer toggle reaches through set_drawer_open
+    // (v0.18.2): bounds only, never hidden or shown, and
+    // one set_bounds so it cannot flash at a half size.
+    if let Some(wv) = app.get_webview(POPUP_LABEL) {
+        let (ppos, psize) = popup_bounds(window, drawer);
+        set_bounds_logical(&wv, ppos, psize);
+    }
+    // Final rects for the visible panes. A drawer pushes
+    // the single-mode service (v0.11.1); in split mode both
+    // panes share what the drawer leaves (v0.19.0). The
+    // companion sits below its header strip (v0.9.1) and
+    // parks while the picker owns its pane.
+    let main_size = main_pane_size(csize, split, drawer_w, ratio);
+    let mut desired: Vec<(String, PaneRect)> = Vec::new();
+    if let Some(label) = &active {
+        if !crashed.contains(label) {
+            desired.push((
+                label.clone(),
+                PaneRect { x: cpos.x, y: cpos.y, w: main_size.width, h: main_size.height },
+            ));
         }
-        if Some(label) == active.as_deref() {
-            if split {
-                let _ = wv.set_position(cpos);
-                let _ = wv.set_size(LogicalSize::new(main_w, csize.height));
-            } else if drawer {
-                // A right-side drawer pushes the service
-                // (v0.11.1): the freed strip on the right is
-                // exactly the drawer's CSS width.
-                let _ = wv.set_position(cpos);
-                let _ = wv.set_size(LogicalSize::new(
-                    (csize.width - drawer_width(window)).max(0.0),
-                    csize.height,
-                ));
-            } else {
-                let _ = wv.set_position(cpos);
-                let _ = wv.set_size(csize);
-            }
-            if blocked {
-                let _ = wv.hide();
-            } else {
-                let _ = wv.show();
-            }
-        } else if split && !picking && !drawer && Some(label) == companion.as_deref() {
-            // Below the UI's companion header strip (v0.9.1):
-            // the strip owns the top COMPANION_STRIP_H px of
-            // the right pane, so the webview starts lower and
-            // is shorter; its height keeps the same 100px
-            // floor service_bounds gives the content area.
-            let _ = wv.set_position(LogicalPosition::new(
-                cpos.x + main_w + DIVIDER_W,
-                cpos.y + COMPANION_STRIP_H,
-            ));
-            let _ = wv.set_size(LogicalSize::new(
-                avail - main_w,
-                (csize.height - COMPANION_STRIP_H).max(100.0),
-            ));
-            if blocked {
-                let _ = wv.hide();
-            } else {
-                let _ = wv.show();
-            }
-        } else {
-            // Parked: off-screen at full content size (already
-            // correct when activated), still shown so the page
-            // keeps running unthrottled — unless the UI owns the
-            // screen, in which case it hides like everything else.
-            let _ = wv.set_size(csize);
-            if blocked {
-                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
-                let _ = wv.hide();
-            } else {
-                park_webview(wv);
+    }
+    if split && !picking {
+        if let Some(label) = &companion {
+            if !crashed.contains(label) && Some(label) != active.as_ref() {
+                desired.push((label.clone(), companion_rect(cpos, csize, drawer_w, ratio)));
             }
         }
     }
+    // Every alive service webview, by label. The map is
+    // only a lookup here; layout_order decides the
+    // sequence, so HashMap order never reaches the screen.
+    let webviews: HashMap<String, tauri::Webview> = app
+        .webviews()
+        .into_iter()
+        .filter(|(label, _)| label.starts_with("service-"))
+        .collect();
+    desired.retain(|(label, _)| webviews.contains_key(label));
+    let desired_labels: HashSet<String> =
+        desired.iter().map(|(label, _)| label.clone()).collect();
+    let parked: Vec<String> = webviews
+        .keys()
+        .filter(|label| !desired_labels.contains(*label))
+        .cloned()
+        .collect();
+    let was_visible = state.layout_visible.lock().unwrap().clone();
+    let last_rects = state.layout_rects.lock().unwrap().clone();
+    let (parked_first, panes, parked_last) =
+        layout_order(&desired, &parked, &was_visible, &last_rects);
+    // Parked size = main-pane size (v0.19.1), so the next
+    // switch is a pure move. Parked webviews stay shown
+    // off-screen (see park_webview), including under a modal
+    // (v0.19.2); only the lock screen and the link popup
+    // hide them like everything else.
+    let park_rect = PaneRect {
+        x: PARK_POS,
+        y: PARK_POS,
+        w: main_size.width,
+        h: main_size.height,
+    };
+    let mut applied: HashMap<String, PaneRect> = HashMap::new();
+    let park = |label: &str, move_first: bool, applied: &mut HashMap<String, PaneRect>| {
+        if let Some(wv) = webviews.get(label) {
+            if move_first {
+                // The outgoing service: leave the screen at
+                // its current size first, resize only once
+                // parked, so no frame shows it at the
+                // parked size on screen.
+                let _ = wv.set_position(LogicalPosition::new(PARK_POS, PARK_POS));
+            }
+            set_bounds_logical(wv, park_rect.pos(), park_rect.size());
+            if blocked {
+                let _ = wv.hide();
+            } else {
+                let _ = wv.show();
+            }
+            applied.insert(label.to_string(), park_rect);
+        }
+    };
+    for label in &parked_first {
+        park(label, false, &mut applied);
+    }
+    for (label, rect) in &panes {
+        if let Some(wv) = webviews.get(label) {
+            // Under a modal the pane parks shown at its own
+            // final size (v0.19.2); the move back on close
+            // changes position only.
+            let rect = pane_rect_for(*rect, park_blocked);
+            set_bounds_logical(wv, rect.pos(), rect.size());
+            if blocked {
+                let _ = wv.hide();
+            } else {
+                let _ = wv.show();
+            }
+            applied.insert(label.clone(), rect);
+        }
+    }
+    for label in &parked_last {
+        park(label, true, &mut applied);
+    }
+    *state.layout_rects.lock().unwrap() = applied;
+    *state.layout_visible.lock().unwrap() = if blocked || park_blocked {
+        HashSet::new()
+    } else {
+        desired_labels
+    };
 }
 
 /// The split view double gate: the monitor the window sits on
@@ -762,9 +1693,10 @@ fn make_download_handler(
 }
 
 /// Global shortcuts owned by Sodium: Ctrl+1..9 (switch service),
-/// Alt+Space (quick switcher), Ctrl+, (settings panel, v0.12.0)
-/// and Alt+Shift+L (lock the app, v0.15.0 — the Rambox pattern).
-/// They are registered only while the
+/// Ctrl+Tab / Ctrl+Shift+Tab (step through services in sidebar
+/// order, v0.18.0), Alt+Space (quick switcher), Ctrl+, (settings
+/// panel, v0.12.0) and Alt+Shift+L (lock the app, v0.15.0 — the
+/// Rambox pattern). They are registered only while the
 /// Sodium window is focused (and released on blur, so other apps keep
 /// their keys): keydown events inside a service webview never reach
 /// Sodium's own UI, so without this the shortcuts would be dead
@@ -787,6 +1719,14 @@ fn focus_shortcuts() -> Vec<tauri_plugin_global_shortcut::Shortcut> {
     .collect();
     list.push(Shortcut::new(Some(Modifiers::ALT), Code::Space));
     list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Comma));
+    // Ctrl+Tab steps forward, Ctrl+Shift+Tab steps back through
+    // the services in sidebar order (v0.18.0 — the order set in
+    // Settings, not most-recently-used; Agung, 8 Des 2026).
+    list.push(Shortcut::new(Some(Modifiers::CONTROL), Code::Tab));
+    list.push(Shortcut::new(
+        Some(Modifiers::CONTROL | Modifiers::SHIFT),
+        Code::Tab,
+    ));
     list.push(Shortcut::new(
         Some(Modifiers::ALT | Modifiers::SHIFT),
         Code::KeyL,
@@ -872,11 +1812,18 @@ fn save_window_state(app: &tauri::AppHandle, window: &tauri::Window) {
 
 /// Bounds for the link popup: floating over the content area with a
 /// margin on every side, below the top bar and the UI's link bar.
-fn popup_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+/// While a right-side drawer is open (v0.18.2) the popup shrinks by
+/// the drawer's width, like the active service (v0.11.1): the popup
+/// is a native webview above the UI webview, so at full width it
+/// would cover the drawer. Position, height, and margins unchanged.
+fn popup_bounds(window: &tauri::Window, drawer_open: bool) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let size = logical_inner_size(window);
     let x = SIDEBAR_W + 24.0;
     let y = TOPBAR_H + LINKBAR_H + 16.0;
-    let w = (size.width - x - 24.0).max(200.0);
+    let mut w = (size.width - x - 24.0).max(200.0);
+    if drawer_open {
+        w = (w - drawer_width(window)).max(200.0);
+    }
     let h = (size.height - y - 24.0).max(200.0);
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
 }
@@ -890,6 +1837,7 @@ fn create_service_webview(
     window: &tauri::Window,
     id: &str,
     url: &str,
+    role: InitialRole,
 ) -> Result<(), String> {
     let label = label_for(id);
     // Bump this id's profile generation BEFORE its folder is
@@ -917,14 +1865,43 @@ fn create_service_webview(
     let app_for_perm = app.clone();
     let id_for_title = id.to_string();
     let id_for_perm = id.to_string();
+    let id_for_links = id.to_string();
+    let mut load_incarnation_slot =
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed.clone()))
         .data_directory(data_dir)
         // Tauri's own drop handler replaces WebView2's on Windows,
         // so dropped files would never reach the page (no attaching
         // files in WhatsApp). Disabling it lets the page handle drops.
         .disable_drag_drop_handler()
+        // Loading-bar safety net (v0.19.1): the builder hook
+        // is registered before navigation starts, so it
+        // cannot miss the initial load the way the COM
+        // watchers attached after add_child can. It only
+        // ever lifts/closes the id-less initial state; once
+        // the COM watcher adopts a NavigationId, its
+        // NavigationCompleted is the authority. The
+        // incarnation is filled in below, before add_child.
+        .on_page_load({
+            let app_for_load = app.clone();
+            let id_for_load = id.to_string();
+            let incarnation_slot = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            load_incarnation_slot = incarnation_slot.clone();
+            move |_wv, payload| {
+                let incarnation =
+                    incarnation_slot.load(std::sync::atomic::Ordering::SeqCst);
+                if incarnation == 0 {
+                    return;
+                }
+                let event = match payload.event() {
+                    PageLoadEvent::Started => LoadEvent::PageStarted,
+                    PageLoadEvent::Finished => LoadEvent::PageFinished,
+                };
+                apply_load_event(&app_for_load, &id_for_load, incarnation, event);
+            }
+        })
         .on_new_window(move |u, _features| {
-            let _ = app_for_links.emit_to(UI_LABEL, "link-clicked", u.to_string());
+            let _ = app_for_links.emit_to(UI_LABEL, "link-clicked", (id_for_links.clone(), u.to_string()));
             NewWindowResponse::Deny
         })
         .on_download(make_download_handler(
@@ -1012,16 +1989,50 @@ fn create_service_webview(
         }
     }
     builder = builder.initialization_script(init_script);
-    let (pos, size) = service_bounds(window);
-    let wv = window
-        .add_child(builder, pos, size)
-        .map_err(|e| e.to_string())?;
+    // Geometry + loading bar (v0.19.1): the initial load
+    // state exists BEFORE add_child (its NavigationStarting
+    // may fire before any watcher attaches), and the
+    // webview is created parked at its role's final size,
+    // so the first frame the user sees already has final
+    // bounds; the caller applies zoom while it is still
+    // parked, then layout only moves it into place.
+    let incarnation = begin_load_state(app, state, id, url);
+    load_incarnation_slot.store(incarnation, std::sync::atomic::Ordering::SeqCst);
+    let size = initial_service_size(state, window, role);
+    let wv = match window.add_child(
+        builder,
+        LogicalPosition::new(PARK_POS, PARK_POS),
+        size,
+    ) {
+        Ok(wv) => wv,
+        Err(e) => {
+            clear_load_state(app, state, id, Some(incarnation));
+            return Err(e.to_string());
+        }
+    };
+    // Zoom while still parked, before any layout can move
+    // the webview on screen at the wrong scale. Callers
+    // used to do this after creation; doing it here covers
+    // every creation path (switch, companion, hidden
+    // start, crash recreate) in one place.
+    let z = state.zoom.lock().unwrap().get(id).copied().unwrap_or(1.0);
+    let _ = wv.set_zoom(z);
     attach_bridge(app, &wv, id);
+    // Crash/nav watchers (v0.18.3): ProcessFailed recovery and
+    // the history/source reports behind the topbar buttons.
+    // The creation URL is remembered first, so a browser-
+    // process crash can recreate this webview as-is.
+    state
+        .service_urls
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), url.to_string());
+    attach_service_watchers(app, &wv, id, incarnation);
     // Download observer (v0.14.0): progress for this
     // webview's downloads, through the same with_webview
     // channel as the bridge — see attach_download_observer
     // for the observe-only discipline.
-    attach_download_observer(app, &wv, id);
+    attach_download_observer(app, &wv, id, Some(incarnation));
     Ok(())
 }
 
@@ -1230,7 +2241,12 @@ fn clear_download_state(app: &tauri::AppHandle, state: &AppState, label: &str, s
 /// event; the observer reads ResultFilePath off the
 /// operation only to label its own progress rows.
 #[cfg(target_os = "windows")]
-fn attach_download_observer(app: &tauri::AppHandle, wv: &tauri::Webview, source: &str) {
+fn attach_download_observer(
+    app: &tauri::AppHandle,
+    wv: &tauri::Webview,
+    source: &str,
+    incarnation: Option<u64>,
+) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_4};
     use webview2_com::DownloadStartingEventHandler;
     use windows::core::Interface;
@@ -1269,6 +2285,26 @@ fn attach_download_observer(app: &tauri::AppHandle, wv: &tauri::Webview, source:
                 return Ok(());
             };
             let op = unsafe { args.DownloadOperation() }?;
+            // Loading-bar correlation (v0.19.1): a download
+            // that replaced a navigation must not leave the
+            // bar hanging. DownloadStarting carries no
+            // NavigationId, so the operation URI is matched
+            // against the navigation URI in load_transition.
+            // Observe-only still: nothing is written back.
+            if let Some(incarnation) = incarnation {
+                use webview2_com::take_pwstr;
+                use windows::core::PWSTR;
+                let mut raw = PWSTR::null();
+                if unsafe { op.Uri(&mut raw) }.is_ok() {
+                    let uri = take_pwstr(raw);
+                    apply_load_event(
+                        &handler_app,
+                        &handler_source,
+                        incarnation,
+                        LoadEvent::Download { uri },
+                    );
+                }
+            }
             register_download(&handler_app, &handler_source, op);
             Ok(())
         }));
@@ -1287,7 +2323,658 @@ fn attach_download_observer(app: &tauri::AppHandle, wv: &tauri::Webview, source:
 /// simply no download observer and the drawer keeps the
 /// start/finish behaviour it had before v0.14.0.
 #[cfg(not(target_os = "windows"))]
-fn attach_download_observer(_app: &tauri::AppHandle, _wv: &tauri::Webview, _source: &str) {}
+fn attach_download_observer(
+    _app: &tauri::AppHandle,
+    _wv: &tauri::Webview,
+    _source: &str,
+    _incarnation: Option<u64>,
+) {}
+
+/// Drop one webview's crash/nav watcher state (v0.18.3): the
+/// registration claim, the crashed mark, and the budget record
+/// go with the webview, so a re-created webview is watched
+/// again and starts with a full recovery budget. The UI hears
+/// "service-recovered" when a marked service disappears this
+/// way (eviction, Bebaskan RAM, disable), so its rail marker
+/// and recovery panel never outlive the webview.
+fn clear_crash_state(app: &tauri::AppHandle, state: &AppState, id: &str) {
+    let label = label_for(id);
+    state.watchers_attached.lock().unwrap().remove(&label);
+    state
+        .watcher_claims
+        .lock()
+        .unwrap()
+        .retain(|claim| !claim.starts_with(&format!("{label}#")));
+    // The loading bar dies with the webview too (v0.19.1),
+    // on every path that already funnels through here:
+    // eviction, disable, delete, Bebaskan RAM, recreate.
+    clear_load_state(app, state, id, None);
+    let was_crashed = state.crashed.lock().unwrap().remove(&label);
+    state.crash_state.lock().unwrap().remove(id);
+    if was_crashed {
+        let _ = app.emit_to(UI_LABEL, "service-recovered", id.to_string());
+    }
+}
+
+/// Run one layout pass if the main window exists yet.
+fn layout_now(app: &tauri::AppHandle, state: &AppState) {
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        layout_services(app, state, &window);
+    }
+}
+
+/// Mark a service crashed: layout parks its native webview and
+/// the UI shows the recovery panel (active/companion) or the
+/// rail marker (background). No toast either way — a
+/// background crash waits quietly, per Agung's decision.
+fn mark_crashed(app: &tauri::AppHandle, state: &AppState, id: &str, kind: &str) {
+    state.crashed.lock().unwrap().insert(label_for(id));
+    let _ = app.emit_to(UI_LABEL, "service-crashed", (id.to_string(), kind.to_string()));
+    layout_now(app, state);
+}
+
+/// Read the honest navigation state off a CoreWebView2 and
+/// report it to the UI (v0.18.3): CanGoBack / CanGoForward /
+/// Source are WebView2's own truth, including single-page-app
+/// navigations Source follows. A failed read reports nothing —
+/// the buttons keep their last honest state instead of
+/// flickering to a guessed one.
+#[cfg(target_os = "windows")]
+fn emit_nav_state(
+    app: &tauri::AppHandle,
+    id: &str,
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+) {
+    use webview2_com::take_pwstr;
+    use windows::core::{BOOL, PWSTR};
+    let mut back = BOOL::default();
+    let mut fwd = BOOL::default();
+    let mut raw = PWSTR::null();
+    let ok = unsafe { core.CanGoBack(&mut back) }.is_ok()
+        && unsafe { core.CanGoForward(&mut fwd) }.is_ok()
+        && unsafe { core.Source(&mut raw) }.is_ok();
+    if !ok {
+        return;
+    }
+    let url = take_pwstr(raw);
+    let _ = app.emit_to(
+        UI_LABEL,
+        "nav-state",
+        (id.to_string(), back.as_bool(), fwd.as_bool(), url),
+    );
+}
+
+/// Claim one watcher handler slot (v0.19.1): true when
+/// this call owns the registration. Claims are taken
+/// synchronously, before the with_webview closure is
+/// queued, exactly like the label claims before them.
+fn claim_watcher(state: &AppState, label: &str, handler: &str) -> bool {
+    state
+        .watcher_claims
+        .lock()
+        .unwrap()
+        .insert(format!("{label}#{handler}"))
+}
+
+/// Release one handler slot after a failed registration,
+/// so a later attach retries only what is missing.
+fn release_watcher(state: &AppState, label: &str, handler: &str) {
+    state
+        .watcher_claims
+        .lock()
+        .unwrap()
+        .remove(&format!("{label}#{handler}"));
+}
+
+/// Attach the navigation-stage watchers behind the loading
+/// bar (v0.19.1) to one CoreWebView2: NavigationStarting,
+/// ContentLoading, DOMContentLoaded (on ICoreWebView2_2;
+/// a failed cast only loses the DOM stage, never the
+/// bar), and NavigationCompleted. Each handler claims its
+/// own slot, reads its args, and feeds load_transition;
+/// none of them writes back (no SetCancel, ever), so
+/// navigation behaviour is untouched. SourceChanged and
+/// HistoryChanged deliberately do NOT feed the bar: SPA
+/// route changes are not document loads.
+#[cfg(target_os = "windows")]
+fn attach_load_watchers(
+    app: &tauri::AppHandle,
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    label: &str,
+    id: &str,
+    incarnation: u64,
+) -> bool {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    use webview2_com::{
+        take_pwstr, ContentLoadingEventHandler, DOMContentLoadedEventHandler,
+        NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    };
+    use windows::core::{Interface, BOOL, PWSTR};
+
+    let state = app.state::<AppState>();
+    let mut ok = true;
+    if claim_watcher(&state, label, "nav-starting") {
+        let handler_app = app.clone();
+        let handler_id = id.to_string();
+        let handler = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut navigation_id = 0u64;
+            let mut redirected = BOOL::default();
+            let mut raw = PWSTR::null();
+            if unsafe { args.NavigationId(&mut navigation_id) }.is_ok()
+                && unsafe { args.IsRedirected(&mut redirected) }.is_ok()
+                && unsafe { args.Uri(&mut raw) }.is_ok()
+            {
+                let uri = take_pwstr(raw);
+                apply_load_event(
+                    &handler_app,
+                    &handler_id,
+                    incarnation,
+                    LoadEvent::Starting {
+                        navigation_id,
+                        uri,
+                        redirected: redirected.as_bool(),
+                    },
+                );
+            }
+            Ok(())
+        }));
+        let mut token = Default::default();
+        if unsafe { core.add_NavigationStarting(&handler, &mut token) }.is_err() {
+            release_watcher(&state, label, "nav-starting");
+            ok = false;
+        }
+    }
+    if claim_watcher(&state, label, "content-loading") {
+        let handler_app = app.clone();
+        let handler_id = id.to_string();
+        let handler = ContentLoadingEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut navigation_id = 0u64;
+            if unsafe { args.NavigationId(&mut navigation_id) }.is_ok() {
+                apply_load_event(
+                    &handler_app,
+                    &handler_id,
+                    incarnation,
+                    LoadEvent::Content { navigation_id },
+                );
+            }
+            Ok(())
+        }));
+        let mut token = Default::default();
+        if unsafe { core.add_ContentLoading(&handler, &mut token) }.is_err() {
+            release_watcher(&state, label, "content-loading");
+            ok = false;
+        }
+    }
+    if claim_watcher(&state, label, "dom-loaded") {
+        let registered = match core.cast::<ICoreWebView2_2>() {
+            Ok(core2) => {
+                let handler_app = app.clone();
+                let handler_id = id.to_string();
+                let handler =
+                    DOMContentLoadedEventHandler::create(Box::new(move |_sender, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut navigation_id = 0u64;
+                        if unsafe { args.NavigationId(&mut navigation_id) }.is_ok() {
+                            apply_load_event(
+                                &handler_app,
+                                &handler_id,
+                                incarnation,
+                                LoadEvent::Dom { navigation_id },
+                            );
+                        }
+                        Ok(())
+                    }));
+                let mut token = Default::default();
+                unsafe { core2.add_DOMContentLoaded(&handler, &mut token) }.is_ok()
+            }
+            Err(_) => false,
+        };
+        if !registered {
+            // An old runtime without ICoreWebView2_2 simply
+            // never reports the DOM stage; the bar runs
+            // content -> done. The claim is released so a
+            // recreated webview retries the cast.
+            release_watcher(&state, label, "dom-loaded");
+        }
+    }
+    if claim_watcher(&state, label, "nav-completed") {
+        let handler_app = app.clone();
+        let handler_id = id.to_string();
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut navigation_id = 0u64;
+            let mut success = BOOL::default();
+            if unsafe { args.NavigationId(&mut navigation_id) }.is_ok()
+                && unsafe { args.IsSuccess(&mut success) }.is_ok()
+            {
+                apply_load_event(
+                    &handler_app,
+                    &handler_id,
+                    incarnation,
+                    LoadEvent::Completed {
+                        navigation_id,
+                        success: success.as_bool(),
+                    },
+                );
+            }
+            Ok(())
+        }));
+        let mut token = Default::default();
+        if unsafe { core.add_NavigationCompleted(&handler, &mut token) }.is_err() {
+            release_watcher(&state, label, "nav-completed");
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// Attach the crash/nav watchers (v0.18.3) plus the
+/// loading-bar navigation watchers (v0.19.1) to one
+/// service webview: ProcessFailed for recovery,
+/// HistoryChanged and SourceChanged for the topbar
+/// buttons, and the four navigation stages for the bar.
+/// Exactly-once discipline: the label is claimed before
+/// the with_webview closure is queued, each handler
+/// claims its own slot inside it, and the label claim is
+/// released when any registration fails so a later
+/// creation retries only the missing handlers.
+#[cfg(target_os = "windows")]
+fn attach_service_watchers(
+    app: &tauri::AppHandle,
+    wv: &tauri::Webview,
+    id: &str,
+    incarnation: u64,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    };
+    use webview2_com::{
+        HistoryChangedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    };
+
+    let label = label_for(id);
+    {
+        let state = app.state::<AppState>();
+        if !state.watchers_attached.lock().unwrap().insert(label.clone()) {
+            return;
+        }
+    }
+    let app = app.clone();
+    let id = id.to_string();
+    let _ = wv.with_webview(move |platform| {
+        let release = |app: &tauri::AppHandle| {
+            let state = app.state::<AppState>();
+            state.watchers_attached.lock().unwrap().remove(&label);
+        };
+        // A closure queued by a webview that has since been
+        // destroyed and recreated must not register its
+        // (stale-incarnation) handlers or steal the new
+        // webview's claims.
+        {
+            let state = app.state::<AppState>();
+            if load_incarnation(&state, &id) != Some(incarnation) {
+                return;
+            }
+        }
+        let controller = platform.controller();
+        let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
+            Ok(c) => c,
+            Err(_) => {
+                release(&app);
+                return;
+            }
+        };
+        let state = app.state::<AppState>();
+        let mut ok = true;
+        if claim_watcher(&state, &label, "process-failed") {
+            let handler_app = app.clone();
+            let handler_id = id.clone();
+            let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if unsafe { args.ProcessFailedKind(&mut kind) }.is_ok() {
+                    handle_process_failed(&handler_app, &handler_id, kind.0);
+                }
+                Ok(())
+            }));
+            let mut token = Default::default();
+            if unsafe { core.add_ProcessFailed(&handler, &mut token) }.is_err() {
+                release_watcher(&state, &label, "process-failed");
+                ok = false;
+            }
+        }
+        if claim_watcher(&state, &label, "history-changed") {
+            let handler_app = app.clone();
+            let handler_id = id.clone();
+            let handler = HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(core) = sender {
+                    emit_nav_state(&handler_app, &handler_id, &core);
+                }
+                Ok(())
+            }));
+            let mut token = Default::default();
+            if unsafe { core.add_HistoryChanged(&handler, &mut token) }.is_err() {
+                release_watcher(&state, &label, "history-changed");
+                ok = false;
+            }
+        }
+        if claim_watcher(&state, &label, "source-changed") {
+            let handler_app = app.clone();
+            let handler_id = id.clone();
+            let handler = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(core) = sender {
+                    emit_nav_state(&handler_app, &handler_id, &core);
+                }
+                Ok(())
+            }));
+            let mut token = Default::default();
+            if unsafe { core.add_SourceChanged(&handler, &mut token) }.is_err() {
+                release_watcher(&state, &label, "source-changed");
+                ok = false;
+            }
+        }
+        if !attach_load_watchers(&app, &core, &label, &id, incarnation) {
+            ok = false;
+        }
+        if !ok {
+            release(&app);
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_service_watchers(
+    _app: &tauri::AppHandle,
+    _wv: &tauri::Webview,
+    _id: &str,
+    _incarnation: u64,
+) {
+}
+
+/// Attach only the loading-bar navigation watchers to the
+/// link popup (v0.19.1; the popup joined the bar by
+/// Agung's decision). No crash/nav watching: the popup
+/// can still be closed and reopened from the same link.
+/// Claims live under the popup label and are cleared when
+/// the popup webview is really destroyed, including the
+/// deferred-download close.
+#[cfg(target_os = "windows")]
+fn attach_popup_watchers(app: &tauri::AppHandle, wv: &tauri::Webview, incarnation: u64) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+
+    {
+        let state = app.state::<AppState>();
+        if !state
+            .watchers_attached
+            .lock()
+            .unwrap()
+            .insert(POPUP_LABEL.to_string())
+        {
+            return;
+        }
+    }
+    let app = app.clone();
+    let _ = wv.with_webview(move |platform| {
+        {
+            let state = app.state::<AppState>();
+            if load_incarnation(&state, POPUP_LABEL) != Some(incarnation) {
+                return;
+            }
+        }
+        let controller = platform.controller();
+        let core: ICoreWebView2 = match unsafe { controller.CoreWebView2() } {
+            Ok(c) => c,
+            Err(_) => {
+                let state = app.state::<AppState>();
+                state.watchers_attached.lock().unwrap().remove(POPUP_LABEL);
+                return;
+            }
+        };
+        if !attach_load_watchers(&app, &core, POPUP_LABEL, POPUP_LABEL, incarnation) {
+            let state = app.state::<AppState>();
+            state.watchers_attached.lock().unwrap().remove(POPUP_LABEL);
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_popup_watchers(_app: &tauri::AppHandle, _wv: &tauri::Webview, _incarnation: u64) {}
+
+/// Drop the popup's load state and watcher claims when its
+/// webview is really destroyed (v0.19.1). A deferred close
+/// (download in flight) keeps both until settle_popup_close
+/// destroys the webview for real.
+fn clear_popup_load_state(app: &tauri::AppHandle, state: &AppState) {
+    state.watchers_attached.lock().unwrap().remove(POPUP_LABEL);
+    state
+        .watcher_claims
+        .lock()
+        .unwrap()
+        .retain(|claim| !claim.starts_with(&format!("{POPUP_LABEL}#")));
+    clear_load_state(app, state, POPUP_LABEL, None);
+}
+
+/// Recreate one service's webview in place (v0.18.3): same id,
+/// same creation URL, same profile folder, so the login
+/// session survives a browser-process crash. The active /
+/// companion slots and the MRU position destroy_webview
+/// clears are restored around the recreation, so layout and
+/// the next eviction see the service exactly where it was.
+/// Caller holds the lifecycle lock.
+fn recreate_service_webview(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
+) -> Result<(), String> {
+    let label = label_for(id);
+    let url = state
+        .service_urls
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .ok_or("service url unknown")?;
+    let was_active = state.active.lock().unwrap().as_deref() == Some(label.as_str());
+    let was_companion = state.companion.lock().unwrap().as_deref() == Some(label.as_str());
+    let mru_index = state
+        .alive_mru
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|l| l == &label);
+    destroy_webview(app, state, id);
+    let window = state
+        .main_window
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("main window missing")?;
+    let role = if was_active {
+        InitialRole::Main
+    } else if was_companion {
+        InitialRole::Companion
+    } else {
+        InitialRole::Parked
+    };
+    let result = create_service_webview(app, state, &window, id, &url, role);
+    if was_active {
+        *state.active.lock().unwrap() = Some(label.clone());
+    }
+    if was_companion {
+        *state.companion.lock().unwrap() = Some(label.clone());
+    }
+    if result.is_ok() {
+        if let Some(wv) = app.get_webview(&label) {
+            let z = state.zoom.lock().unwrap().get(id).copied().unwrap_or(1.0);
+            let _ = wv.set_zoom(z);
+        }
+        ensure_bridge_attached(app, state, id);
+        let mut mru = state.alive_mru.lock().unwrap();
+        mru.retain(|l| l != &label);
+        let at = mru_index.unwrap_or(0).min(mru.len());
+        mru.insert(at, label.clone());
+    }
+    layout_services(app, state, &window);
+    result
+}
+
+/// One ProcessFailed report, routed by kind (v0.18.3). Runs
+/// inside the COM callback, so it only does bookkeeping and
+/// spawns the recovery thread — the reload / recreation
+/// happens after the callback returns, never inside it. A
+/// report for a webview the user already destroyed (disable,
+/// delete, Bebaskan RAM racing the event) is dropped: the
+/// label is no longer alive.
+fn handle_process_failed(app: &tauri::AppHandle, id: &str, kind: i32) {
+    let action = crash_action(kind);
+    if action == CrashAction::Ignore {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let label = label_for(id);
+    if !state.alive_mru.lock().unwrap().contains(&label) {
+        return;
+    }
+    if action == CrashAction::Unresponsive {
+        let (mark_now, last_ms) = {
+            let mut map = state.crash_state.lock().unwrap();
+            let entry = map.entry(id.to_string()).or_default();
+            entry.unresponsive_count += 1;
+            entry.last_unresponsive_ms = unix_ms();
+            let mark = unresponsive_should_mark(entry.unresponsive_count)
+                && !entry.unresponsive_marked;
+            if mark {
+                entry.unresponsive_marked = true;
+            }
+            (mark, entry.last_unresponsive_ms)
+        };
+        if mark_now {
+            mark_crashed(app, &state, id, "unresponsive");
+            // If the renderer recovers on its own, the repeat
+            // events stop; after a quiet spell the panel takes
+            // itself away instead of waiting for a click.
+            let app2 = app.clone();
+            let id2 = id.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(12));
+                let state = app2.state::<AppState>();
+                let clear = {
+                    let mut map = state.crash_state.lock().unwrap();
+                    match map.get_mut(&id2) {
+                        Some(entry)
+                            if entry.unresponsive_marked
+                                && entry.last_unresponsive_ms == last_ms =>
+                        {
+                            entry.unresponsive_marked = false;
+                            entry.unresponsive_count = 0;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if clear {
+                    state.crashed.lock().unwrap().remove(&label_for(&id2));
+                    let _ = app2.emit_to(UI_LABEL, "service-recovered", id2.clone());
+                    layout_now(&app2, &state);
+                }
+            });
+        }
+        return;
+    }
+    // Reload / Recreate spend the one automatic recovery.
+    let allowed = {
+        let mut map = state.crash_state.lock().unwrap();
+        let entry = map.entry(id.to_string()).or_default();
+        if entry.auto_used {
+            false
+        } else {
+            entry.auto_used = true;
+            entry.last_recovery_ms = unix_ms();
+            true
+        }
+    };
+    if !allowed {
+        // The crash panel takes over; the bar must not keep
+        // claiming a load is running (v0.19.1).
+        if let Some(incarnation) = load_incarnation(&state, id) {
+            apply_load_event(
+                app,
+                id,
+                incarnation,
+                LoadEvent::Completed {
+                    navigation_id: state
+                        .load_states
+                        .lock()
+                        .unwrap()
+                        .get(id)
+                        .and_then(|entry| entry.navigation_id)
+                        .unwrap_or(0),
+                    success: false,
+                },
+            );
+        }
+        mark_crashed(app, &state, id, "crashed");
+        return;
+    }
+    let app2 = app.clone();
+    let id2 = id.to_string();
+    std::thread::spawn(move || {
+        // Let the failed process finish dying before touching
+        // the webview again.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let state = app2.state::<AppState>();
+        let label = label_for(&id2);
+        if !state.alive_mru.lock().unwrap().contains(&label) {
+            return;
+        }
+        match action {
+            CrashAction::Reload => {
+                let ok = app2
+                    .get_webview(&label)
+                    .map(|wv| wv.reload().is_ok())
+                    .unwrap_or(false);
+                if !ok {
+                    mark_crashed(&app2, &state, &id2, "crashed");
+                }
+            }
+            CrashAction::Recreate => {
+                // Same serialization as the lifecycle
+                // commands: this thread blocks on webview
+                // creation exactly like an async command does,
+                // never on the main thread the callback ran on.
+                let _lifecycle = state.lifecycle.lock().unwrap();
+                if !state.alive_mru.lock().unwrap().contains(&label) {
+                    return;
+                }
+                let result = recreate_service_webview(&app2, &state, &id2);
+                // destroy_webview inside the recreation cleared
+                // the budget record; the spent budget stands.
+                {
+                    let mut map = state.crash_state.lock().unwrap();
+                    let entry = map.entry(id2.clone()).or_default();
+                    entry.auto_used = true;
+                    entry.last_recovery_ms = unix_ms();
+                }
+                if result.is_err() {
+                    mark_crashed(&app2, &state, &id2, "crashed");
+                }
+            }
+            _ => {}
+        }
+    });
+}
 
 /// Register one freshly started download with the observer
 /// (v0.14.0): mint its id, store the live operation for the
@@ -1431,6 +3118,7 @@ fn settle_popup_close(app: &tauri::AppHandle) {
         let _ = wv.close();
     }
     clear_download_state(app, &state, POPUP_LABEL, "link-popup");
+    clear_popup_load_state(app, &state);
 }
 
 /// Short Indonesian label for an interrupt reason (v0.14.0),
@@ -1681,6 +3369,43 @@ fn files_exist(paths: Vec<String>) -> Vec<bool> {
         .collect()
 }
 
+/// SHA-256 of a local file, hex-encoded (S7, v0.17.2): the UI
+/// verifies a downloaded update installer against the digest
+/// GitHub publishes for that asset before the Install button
+/// becomes available. Sync command, no State, no new API
+/// surface beyond std::fs and the sha2 crate (already in
+/// Cargo.lock as a transitive dependency at 0.11.2).
+#[tauri::command]
+fn file_sha256(path: String) -> Result<String, String> {
+    // R40: stream in 64 KiB chunks instead of reading the whole
+    // file into RAM, and refuse files above 1 GiB before reading.
+    const MAX_HASH_BYTES: u64 = 1024 * 1024 * 1024;
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > MAX_HASH_BYTES {
+        return Err("file terlalu besar untuk di-hash (maks 1 GiB)".to_string());
+    }
+    use sha2::Digest;
+    use std::io::Read;
+    let mut hasher = sha2::Sha256::new();
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    // sha2 0.11's digest Output does not implement LowerHex,
+    // so encode the hex by hand, byte by byte.
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>())
+}
+
 /// One bounded string field out of a bridge message: anything
 /// that is not a string is empty, anything longer is cut.
 fn bridge_str(v: &serde_json::Value, key: &str, max: usize) -> String {
@@ -1819,8 +3544,35 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
             // alive in this page — it posts one at script
             // start and one on DOMContentLoaded. The raw
             // contact was already counted in the handler
-            // closure; there is nothing else to do with it
-            // until the v0.11.0 panel surfaces liveness.
+            // closure. Since v0.18.3 it also settles crash
+            // bookkeeping: a hello shortly after an automatic
+            // recovery proves the reload worked, so a crash
+            // mark from a second failure clears; the recovery
+            // budget itself refills only after a quiet minute,
+            // so a crash-reload-crash loop cannot refill it.
+            let now = unix_ms();
+            let (clear_mark, refill) = {
+                let mut map = state.crash_state.lock().unwrap();
+                match map.get_mut(id) {
+                    Some(entry) => {
+                        let clear = entry.last_recovery_ms > 0
+                            && now.saturating_sub(entry.last_recovery_ms) > 5_000;
+                        let refill = entry.last_recovery_ms > 0
+                            && now.saturating_sub(entry.last_recovery_ms) > 60_000;
+                        if refill {
+                            entry.auto_used = false;
+                            entry.unresponsive_count = 0;
+                        }
+                        (clear, refill)
+                    }
+                    None => (false, false),
+                }
+            };
+            let _ = refill;
+            if clear_mark && state.crashed.lock().unwrap().remove(&label_for(id)) {
+                let _ = app.emit_to(UI_LABEL, "service-recovered", id.to_string());
+                layout_now(app, &state);
+            }
         }
         Some("pagepointer") => {
             // Outside-click signal for the right-side
@@ -2012,10 +3764,8 @@ async fn start_service_hidden(
         .unwrap()
         .clone()
         .ok_or("main window missing")?;
-    create_service_webview(&app, &state, &window, &id, &url)?;
+    create_service_webview(&app, &state, &window, &id, &url, InitialRole::Parked)?;
     if let Some(wv) = app.get_webview(&label) {
-        let z = state.zoom.lock().unwrap().get(&id).copied().unwrap_or(1.0);
-        let _ = wv.set_zoom(z);
         park_webview(&wv);
     }
     // Same MRU discipline as switch_service (v0.16.3): newest
@@ -2040,73 +3790,6 @@ async fn start_service_hidden(
     // the park.
     layout_services(&app, &state, &window);
     Ok(())
-}
-
-/// Pastikan webview layanan tersedia untuk Agent (dipanggil dari thread latar).
-/// Mengikuti disiplin lifecycle yang sama dengan `switch_service`: kunci
-/// `service_lifecycle`, evict sebelum create jika perlu, `retain` + `insert(0)`
-/// di `alive_mru`, serta `evict_over_limit` sesudahnya.
-pub(crate) fn ensure_service_webview(
-    app: &tauri::AppHandle,
-    id: &str,
-    url: &str,
-) -> Result<tauri::Webview, String> {
-    let label = label_for(id);
-    if let Some(wv) = app.get_webview(&label) {
-        return Ok(wv);
-    }
-    if !valid_id(id) || !valid_url(url) {
-        return Err("Layanan tidak valid".to_string());
-    }
-    let app_clone = app.clone();
-    let id_s = id.to_string();
-    let url_s = url.to_string();
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    app.run_on_main_thread(move || {
-        let res = (|| {
-            let state = app_clone.state::<AppState>();
-            let _lifecycle = state.service_lifecycle.lock().unwrap();
-            let lbl = label_for(&id_s);
-            if app_clone.get_webview(&lbl).is_some() {
-                return Ok(());
-            }
-            let window = state
-                .main_window
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| "main window missing".to_string())?;
-            if !state.pinned.lock().unwrap().contains(&id_s) {
-                let max = *state.max_alive.lock().unwrap();
-                if max > 0 {
-                    evict_down_to(&app_clone, &state, max - 1);
-                }
-            }
-            create_service_webview(&app_clone, &state, &window, &id_s, &url_s)?;
-            if let Some(wv) = app_clone.get_webview(&lbl) {
-                let z = state.zoom.lock().unwrap().get(&id_s).copied().unwrap_or(1.0);
-                let _ = wv.set_zoom(z);
-                park_webview(&wv);
-            }
-            ensure_bridge_attached(&app_clone, &state, &id_s);
-            {
-                let mut mru = state.alive_mru.lock().unwrap();
-                mru.retain(|l| l != &lbl);
-                mru.insert(0, lbl);
-            }
-            layout_services(&app_clone, &state, &window);
-            evict_over_limit(&app_clone, &state);
-            Ok(())
-        })();
-        let _ = tx.send(res);
-    })
-    .map_err(|e| e.to_string())?;
-    rx.recv_timeout(std::time::Duration::from_secs(10))
-        .map_err(|_| "Timeout membuat webview layanan".to_string())??;
-    // Beri jeda singkat agar halaman awal mulai termuat
-    std::thread::sleep(std::time::Duration::from_millis(2500));
-    app.get_webview(&label)
-        .ok_or_else(|| "Webview layanan gagal dibuka".to_string())
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -2184,11 +3867,16 @@ fn make_tray_menu(
         lock_configured,
         None::<&str>,
     )?;
+    // "Bebaskan RAM" (v0.18.0): forwarded to the UI as an event,
+    // exactly like tray-mute — the UI owns the action and its
+    // toast (see the "free-ram" event).
+    let free_ram_item = MenuItem::with_id(app, "tray-free-ram", "Bebaskan RAM", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "tray-quit", "Keluar", true, None::<&str>)?;
     MenuBuilder::new(app)
         .item(&open_item)
         .item(&mute_item)
         .item(&lock_item)
+        .item(&free_ram_item)
         .separator()
         .item(&quit_item)
         .build()
@@ -2217,6 +3905,11 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             // owns the lock screen; see the "lock-app" event.
             "tray-lock" => {
                 let _ = app.emit_to(UI_LABEL, "lock-app", ());
+            }
+            // "Bebaskan RAM" (v0.18.0): forwarded to the UI,
+            // which runs free_ram and shows the toast.
+            "tray-free-ram" => {
+                let _ = app.emit_to(UI_LABEL, "free-ram", ());
             }
             "tray-quit" => begin_graceful_shutdown(app),
             _ => {}
@@ -2274,7 +3967,7 @@ async fn switch_service(
                 evict_down_to(&app, &state, max - 1);
             }
         }
-        create_service_webview(&app, &state, &window, &id, &url)?;
+        create_service_webview(&app, &state, &window, &id, &url, InitialRole::Main)?;
     }
 
     // Apply this service's own zoom level to the (possibly just created)
@@ -2309,6 +4002,22 @@ async fn switch_service(
 
     evict_over_limit(&app, &state);
     Ok(())
+}
+
+/// Hand OS keyboard focus back to the active service webview
+/// (v0.16.7). The UI calls this when the quick switcher is
+/// dismissed without a choice (Escape / outside click): while
+/// the palette is up the UI webview holds the focus, and DOM
+/// focus alone cannot hand it across native webview controls.
+/// No active service (welcome screen) is a successful no-op.
+#[tauri::command]
+fn focus_active_service(app: tauri::AppHandle, state: State<'_, AppState>) {
+    let label = state.active.lock().unwrap().clone();
+    if let Some(label) = label {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.set_focus();
+        }
+    }
 }
 
 /// Destroy least-recently-used non-pinned webviews while more of
@@ -2383,23 +4092,62 @@ fn evict_down_to(app: &tauri::AppHandle, state: &AppState, target: usize) {
                 // service, so this is belt-and-braces today —
                 // but a stale op must never outlive its webview.
                 clear_download_state(app, state, &v, id_from_label(&v));
+                // And its crash/nav watcher state (v0.18.3):
+                // eviction duplicates destroy_webview's cleanup
+                // instead of calling it, so the clear lives here
+                // too — a crashed victim must not keep its rail
+                // marker or recovery panel after eviction.
+                clear_crash_state(app, state, id_from_label(&v));
                 state.alive_mru.lock().unwrap().retain(|l| l != &v);
+                // (T7) The victim can be the active service or
+                // the split companion: MRU order does not always
+                // put the active service first
+                // (split_set_companion inserts the companion at
+                // the front; split_swap swaps the panes without
+                // touching MRU), and split_exit leaves both
+                // panes alive above the limit. A destroyed
+                // webview must not stay the active or companion
+                // slot — clear it and tell the UI, mirroring
+                // close_service / close_webview.
+                let victim_id = id_from_label(&v).to_string();
+                let was_active = {
+                    let mut active = state.active.lock().unwrap();
+                    let hit = active.as_deref() == Some(v.as_str());
+                    if hit {
+                        *active = None;
+                    }
+                    hit
+                };
+                let was_companion = {
+                    let mut comp = state.companion.lock().unwrap();
+                    let hit = comp.as_deref() == Some(v.as_str());
+                    if hit {
+                        *comp = None;
+                    }
+                    hit
+                };
+                if was_active || was_companion {
+                    let _ = app.emit_to(UI_LABEL, "service-evicted", victim_id);
+                }
             }
             None => break,
         }
     }
 }
 
-/// Hide or show all alive service webviews while a UI panel is
-/// open: native webviews layer above the UI, so they would cover
-/// the panel. Hiding is not destroying; sessions stay alive. When
-/// the panels close, the layout pass restores the arrangement —
-/// the active service (and a split companion) in their panes,
-/// the rest parked off-screen (see park_webview). While the link
-/// popup is open, the services stay hidden behind it.
+/// Hide or show all alive service webviews for the lock
+/// screen: native webviews layer above the UI, so they would
+/// cover it. Hiding is not destroying; sessions stay alive.
+/// Modal panels park the panes instead (set_services_parked,
+/// v0.19.2); locking from under a modal clears that park, so
+/// unlock restores the panes directly. While the link popup
+/// is open, the services stay hidden behind it.
 #[tauri::command]
 fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visible: bool) {
     *state.services_hidden.lock().unwrap() = !visible;
+    if !visible {
+        *state.services_parked.lock().unwrap() = false;
+    }
     let link_open = *state.link_open.lock().unwrap();
     if !visible || link_open {
         for wv in app.webviews().values() {
@@ -2423,17 +4171,52 @@ fn set_services_visible(app: tauri::AppHandle, state: State<'_, AppState>, visib
     }
 }
 
-/// Open or close a right-side drawer (v0.11.1 as
+/// Park or restore the service panes while a modal panel
+/// owns the screen (v0.19.2). Parking moves the panes
+/// off-screen still shown at their final size and leaves
+/// background services parked shown untouched, replacing
+/// the old hide-everything cycle whose show painted a black
+/// first frame and reflowed the page in front of the user.
+/// The drawer flag is frozen by the UI for the whole modal,
+/// so geometry cannot change under it; a strip change the
+/// modal itself caused is synced while still parked, before
+/// this restore moves the panes back. The link popup keeps
+/// hiding like before: it is hidden while a modal is up and
+/// restored only if it is still open when the modal closes.
+/// The lock screen never parks; it hides (set_services_visible).
+#[tauri::command]
+fn set_services_parked(app: tauri::AppHandle, state: State<'_, AppState>, parked: bool) {
+    *state.services_parked.lock().unwrap() = parked;
+    if parked {
+        if let Some(wv) = app.get_webview(POPUP_LABEL) {
+            let _ = wv.hide();
+        }
+    }
+    if let Some(window) = state.main_window.lock().unwrap().clone() {
+        layout_services(&app, &state, &window);
+    }
+    if !parked {
+        if let Some(wv) = app.get_webview(POPUP_LABEL) {
+            if *state.link_open.lock().unwrap() {
+                let _ = wv.show();
+            } else {
+                let _ = wv.hide();
+            }
+        }
+    }
+}
+
+/// Take or free the right-side drawer strip (v0.11.1 as
 /// set_inbox_open for the notification drawer; generalized
-/// to set_drawer_open in v0.14.0 for the downloads drawer).
-/// Unlike the modal panels, a drawer does NOT hide the
-/// services: the flag is all the layout pass needs — in
-/// single mode it shrinks the active service by the drawer
-/// width (push), in split mode it parks the companion so
-/// the drawer overlays the right pane. The UI calls this on
-/// every drawer open / close path (the shared panel
-/// machinery routes through it) and once with `false` at
-/// startup, so the flag can never outlive a drawer.
+/// to set_drawer_open in v0.14.0 for the downloads drawer;
+/// the pinned notification panel shares the strip since
+/// v0.19.0). Unlike the modal panels, a drawer does NOT hide
+/// the services: the flag is all the layout pass needs — it
+/// shrinks the active service by the drawer width (push),
+/// and in split mode both panes share what remains. The UI's
+/// drawer state machine calls this whenever the strip is
+/// taken or freed, and once with `false` at startup, so the
+/// flag can never outlive a drawer.
 #[tauri::command]
 fn set_drawer_open(app: tauri::AppHandle, state: State<'_, AppState>, open: bool) {
     *state.drawer_open.lock().unwrap() = open;
@@ -2452,6 +4235,7 @@ async fn open_link_popup(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     url: String,
+    source: Option<String>,
 ) -> Result<(), String> {
     if !valid_url(&url) {
         return Err("invalid url".into());
@@ -2485,25 +4269,69 @@ async fn open_link_popup(
         }
     }
     if let Some(wv) = app.get_webview(POPUP_LABEL) {
+        // Re-navigation of the live popup (v0.19.1): fresh
+        // initial load state under the same incarnation, so
+        // its bar covers this wait too.
+        let incarnation = restart_load_state(&app, &state, POPUP_LABEL, &url);
+        attach_popup_watchers(&app, &wv, incarnation);
         let _ = wv.navigate(parsed);
-        let (pos, size) = popup_bounds(&window);
-        let _ = wv.set_position(pos);
-        let _ = wv.set_size(size);
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        set_bounds_logical(&wv, pos, size);
         let _ = wv.show();
     } else {
+        // The popup shares the profile of the service the link
+        // came from (v0.18.2): its own empty profile asked for a
+        // fresh login on every site. A source that is not a live
+        // service (a link clicked inside the popup itself) falls
+        // back to the active service; with no active service the
+        // popup keeps its own folder.
+        let profile_id = source
+            .filter(|s| app.get_webview(&label_for(s)).is_some())
+            .or_else(|| {
+                state
+                    .active
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(|label| id_from_label(&label).to_string())
+            });
         let data_dir = app
             .path()
             .app_data_dir()
             .map_err(|e| e.to_string())?
             .join("profiles")
-            .join("link-popup");
+            .join(profile_id.as_deref().unwrap_or("link-popup"));
         std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
         let app_for_links = app.clone();
+        let mut popup_incarnation_slot =
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let builder = WebviewBuilder::new(POPUP_LABEL, WebviewUrl::External(parsed))
             .data_directory(data_dir)
             .disable_drag_drop_handler()
+            // Same loading-bar safety net as services
+            // (v0.19.1): only lifts/closes the id-less
+            // initial state.
+            .on_page_load({
+                let app_for_load = app.clone();
+                let incarnation_slot = std::sync::Arc::new(
+                    std::sync::atomic::AtomicU64::new(0),
+                );
+                popup_incarnation_slot = incarnation_slot.clone();
+                move |_wv, payload| {
+                    let incarnation =
+                        incarnation_slot.load(std::sync::atomic::Ordering::SeqCst);
+                    if incarnation == 0 {
+                        return;
+                    }
+                    let event = match payload.event() {
+                        PageLoadEvent::Started => LoadEvent::PageStarted,
+                        PageLoadEvent::Finished => LoadEvent::PageFinished,
+                    };
+                    apply_load_event(&app_for_load, POPUP_LABEL, incarnation, event);
+                }
+            })
             .on_new_window(move |u, _features| {
-                let _ = app_for_links.emit_to(UI_LABEL, "link-clicked", u.to_string());
+                let _ = app_for_links.emit_to(UI_LABEL, "link-clicked", ("link-popup", u.to_string()));
                 NewWindowResponse::Deny
             })
             .on_download(make_download_handler(
@@ -2511,12 +4339,23 @@ async fn open_link_popup(
                 state.download_dir.clone(),
                 "link-popup".to_string(),
             ));
-        let (pos, size) = popup_bounds(&window);
-        let wv = window
-            .add_child(builder, pos, size)
-            .map_err(|e| e.to_string())?;
+        let (pos, size) = popup_bounds(&window, *state.drawer_open.lock().unwrap());
+        // Initial load state before add_child (v0.19.1),
+        // like services: the first NavigationStarting may
+        // fire before the watchers attach.
+        let incarnation = begin_load_state(&app, &state, POPUP_LABEL, &url);
+        popup_incarnation_slot
+            .store(incarnation, std::sync::atomic::Ordering::SeqCst);
+        let wv = match window.add_child(builder, pos, size) {
+            Ok(wv) => wv,
+            Err(e) => {
+                clear_load_state(&app, &state, POPUP_LABEL, Some(incarnation));
+                return Err(e.to_string());
+            }
+        };
+        attach_popup_watchers(&app, &wv, incarnation);
         // Download observer (v0.14.0), same as the services.
-        attach_download_observer(&app, &wv, "link-popup");
+        attach_download_observer(&app, &wv, "link-popup", Some(incarnation));
     }
     Ok(())
 }
@@ -2562,6 +4401,7 @@ fn close_link_popup(app: tauri::AppHandle, state: State<'_, AppState>) {
     // registration must not outlive it, or a re-opened popup
     // would never be observed again (v0.14.0).
     clear_download_state(&app, &state, POPUP_LABEL, "link-popup");
+    clear_popup_load_state(&app, &state);
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
@@ -2575,7 +4415,16 @@ fn open_external(url: String) -> Result<(), String> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("only http/https links can be opened externally".into());
     }
-    std::process::Command::new("explorer")
+    // Porting Fase 0: the opener differs per OS — Explorer on
+    // Windows, `open` on macOS, `xdg-open` on Linux/other Unix.
+    // The URL still goes as a single argument (no shell).
+    #[cfg(target_os = "windows")]
+    let opener = "explorer";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
         .arg(parsed.as_str())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -2624,6 +4473,11 @@ async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: St
     // leaving Batal / Jeda / Lanjut aimed at a dead object.
     // The UI is told about each dropped entry (v0.16.1).
     clear_download_state(&app, &state, &label, &id);
+    clear_crash_state(&app, &state, &id);
+    // The remembered creation URL dies with the service
+    // itself (v0.18.3) — destroy_webview keeps it, because
+    // crash recovery recreates from it.
+    state.service_urls.lock().unwrap().remove(&id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
@@ -2707,19 +4561,22 @@ async fn close_service(app: tauri::AppHandle, state: State<'_, AppState>, id: St
 /// profile folder (session survives). Used by config import, where
 /// a removed or re-URLed service must stop running without losing
 /// the login it may need again if the config is re-imported.
-#[tauri::command]
-async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
-    // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
-    let _lifecycle = state.lifecycle.lock().unwrap();
-    let label = label_for(&id);
+/// Shared with free_ram below; the caller holds the lifecycle
+/// lock (v0.16.3), so this helper takes none.
+fn destroy_webview(app: &tauri::AppHandle, state: &AppState, id: &str) {
+    let label = label_for(id);
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }
-    let _ = app.emit_to(UI_LABEL, "unread-changed", (id.clone(), 0usize));
-    clear_bridge_state(&state, &id);
+    let _ = app.emit_to(UI_LABEL, "unread-changed", (id.to_string(), 0usize));
+    clear_bridge_state(state, id);
     // Same download-observer cleanup as close_service
     // (v0.14.0): the webview is gone, its downloads with it.
-    clear_download_state(&app, &state, &label, &id);
+    clear_download_state(app, state, &label, id);
+    // Crash/nav watcher state dies with the webview too
+    // (v0.18.3); a marked service reports recovered so the
+    // UI marker and panel clear with it.
+    clear_crash_state(app, state, id);
     state.alive_mru.lock().unwrap().retain(|l| l != &label);
     let mut active = state.active.lock().unwrap();
     if active.as_deref() == Some(label.as_str()) {
@@ -2732,11 +4589,74 @@ async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: St
     if comp.as_deref() == Some(label.as_str()) {
         *comp = None;
     }
-    Ok(())
 }
 
 #[tauri::command]
-fn set_pinned(app: tauri::AppHandle, state: State<'_, AppState>, id: String, pinned: bool) {
+async fn close_webview(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    // Lifecycle serialization (v0.16.3): see AppState.lifecycle.
+    let _lifecycle = state.lifecycle.lock().unwrap();
+    destroy_webview(&app, &state, &id);
+    Ok(())
+}
+
+/// "Bebaskan RAM" (v0.18.0): destroy every alive service webview
+/// except the active one, pinned ones, the split companion, and
+/// services with a download in flight. The exemptions reuse the
+/// eviction machine's own sets (split_protected_labels +
+/// dl_ops), so the two paths cannot drift apart; the active
+/// service is the one extra exemption, because eviction may
+/// take it (see T7 in evict_down_to) while freeing RAM must
+/// never blank the screen. Sessions survive: destroy_webview
+/// keeps the profile folder, so a closed service re-opens in
+/// 1-3 s when picked again. Returns how many were closed, so
+/// the UI toast can say the honest number.
+#[tauri::command]
+async fn free_ram(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+    // S28: async + lifecycle, like the five lifecycle commands —
+    // a sync command runs on the main thread, and evicting from
+    // there while a switch holds the lock would deadlock.
+    let _lifecycle = state.lifecycle.lock().unwrap();
+    let victims: Vec<String> = {
+        let alive = state.alive_mru.lock().unwrap().clone();
+        let pinned = state.pinned.lock().unwrap();
+        // While split view is on, its two panes are exempt
+        // exactly like pinned services (see evict_down_to).
+        let protected = split_protected_labels(&state);
+        // Services with a download in flight (v0.14.0) are
+        // exempt the same way: a DownloadOperation dies
+        // with its webview, so closing its source would
+        // silently kill the download mid-flight.
+        let downloading: HashSet<String> = state
+            .dl_ops
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| label_for(&e.source))
+            .collect();
+        let active = state.active.lock().unwrap().clone();
+        alive
+            .into_iter()
+            .filter(|l| {
+                Some(l.as_str()) != active.as_deref()
+                    && !pinned.contains(id_from_label(l))
+                    && !protected.contains(l)
+                    && !downloading.contains(l)
+            })
+            .collect()
+    };
+    let count = victims.len();
+    for label in &victims {
+        destroy_webview(&app, &state, id_from_label(label));
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+async fn set_pinned(app: tauri::AppHandle, state: State<'_, AppState>, id: String, pinned: bool) -> Result<(), String> {
+    // S28: async + lifecycle, like the five lifecycle commands —
+    // a sync command runs on the main thread, and evicting from
+    // there while a switch holds the lock would deadlock.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     {
         let mut set = state.pinned.lock().unwrap();
         if pinned {
@@ -2750,13 +4670,19 @@ fn set_pinned(app: tauri::AppHandle, state: State<'_, AppState>, id: String, pin
     if !pinned {
         evict_over_limit(&app, &state);
     }
+    Ok(())
 }
 
 /// Set how many non-pinned services may be alive at once. 0 = unlimited.
 #[tauri::command]
-fn set_max_alive(app: tauri::AppHandle, state: State<'_, AppState>, max: usize) {
+async fn set_max_alive(app: tauri::AppHandle, state: State<'_, AppState>, max: usize) -> Result<(), String> {
+    // S28: async + lifecycle, like the five lifecycle commands —
+    // a sync command runs on the main thread, and evicting from
+    // there while a switch holds the lock would deadlock.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     *state.max_alive.lock().unwrap() = max;
     evict_over_limit(&app, &state);
+    Ok(())
 }
 
 /// Set the page zoom for one service (1.0 = 100%). Stored per service so
@@ -2764,6 +4690,9 @@ fn set_max_alive(app: tauri::AppHandle, state: State<'_, AppState>, max: usize) 
 /// once when that service's webview is already alive.
 #[tauri::command]
 fn set_service_zoom(app: tauri::AppHandle, state: State<'_, AppState>, id: String, scale: f64) {
+    // S29: defence in depth — a wild scale from an import is
+    // clamped here too, like split_set_ratio clamps its ratio.
+    let scale = scale.clamp(0.5, 2.0);
     state.zoom.lock().unwrap().insert(id.clone(), scale);
     if let Some(wv) = app.get_webview(&label_for(&id)) {
         let _ = wv.set_zoom(scale);
@@ -2847,7 +4776,9 @@ fn refresh_tray_menu(app: &tauri::AppHandle, state: &AppState) {
 /// entering while the gate fails simply changes nothing visible.
 #[tauri::command]
 fn split_enter(app: tauri::AppHandle, state: State<'_, AppState>, ratio: f64) {
-    *state.split_ratio.lock().unwrap() = ratio;
+    // R45: clamp like split_set_ratio — the stored value must
+    // stay in range even for direct invokes.
+    *state.split_ratio.lock().unwrap() = ratio.clamp(0.05, 0.95);
     *state.split_mode.lock().unwrap() = true;
     *state.companion_picking.lock().unwrap() = false;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
@@ -2859,12 +4790,21 @@ fn split_enter(app: tauri::AppHandle, state: State<'_, AppState>, ratio: f64) {
 /// (never closed — leaving split must not kill anything), and
 /// the main pane takes the full content area again.
 #[tauri::command]
-fn split_exit(app: tauri::AppHandle, state: State<'_, AppState>) {
+async fn split_exit(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // S28: async + lifecycle, like the five lifecycle commands —
+    // a sync command runs on the main thread, and evicting from
+    // there while a switch holds the lock would deadlock.
+    let _lifecycle = state.lifecycle.lock().unwrap();
     *state.split_mode.lock().unwrap() = false;
     *state.companion_picking.lock().unwrap() = false;
     if let Some(window) = state.main_window.lock().unwrap().clone() {
         layout_services(&app, &state, &window);
     }
+    // S2 (v0.17.2): leaving split can leave two webviews alive
+    // above the "Hidup bareng" limit — evict back down to it,
+    // like set_max_alive and unpin do.
+    evict_over_limit(&app, &state);
+    Ok(())
 }
 
 /// Choose (or clear, with None) the split companion. Creating the
@@ -2898,11 +4838,14 @@ async fn split_set_companion(
         }
         let label = label_for(&id);
         if app.get_webview(&label).is_none() {
-            create_service_webview(&app, &state, &window, &id, &url)?;
-            if let Some(wv) = app.get_webview(&label) {
-                let z = state.zoom.lock().unwrap().get(&id).copied().unwrap_or(1.0);
-                let _ = wv.set_zoom(z);
-            }
+            create_service_webview(
+                &app,
+                &state,
+                &window,
+                &id,
+                &url,
+                InitialRole::Companion,
+            )?;
         }
         // Same bridge attach insurance as switch_service
         // (v0.10.1): a companion webview that already existed
@@ -3044,7 +4987,18 @@ fn split_drag_start(app: tauri::AppHandle, state: State<'_, AppState>) {
                 continue;
             }
             let size = logical_inner_size(&window);
-            let content_w = size.width - SIDEBAR_W;
+            // A drawer occupying the right strip (v0.19.0)
+            // comes off the split content width here exactly
+            // as in layout_services, or dragging beside a
+            // pinned panel would store a ratio measured
+            // against the full width and the panes would jump
+            // when the drawer closed.
+            let drawer_w = if *state.drawer_open.lock().unwrap() {
+                drawer_width(&window)
+            } else {
+                0.0
+            };
+            let content_w = size.width - SIDEBAR_W - drawer_w;
             if content_w <= DIVIDER_W + 2.0 {
                 continue;
             }
@@ -3086,14 +5040,223 @@ fn reload_service(app: tauri::AppHandle, state: State<'_, AppState>) {
     }
 }
 
-/// Show a downloaded file selected in Explorer.
+/// History back on the active service (v0.18.3), one level
+/// below Tauri: CanGoBack/GoBack exist only on the
+/// CoreWebView2. The button's disabled state comes from the
+/// watchers' nav-state reports, so this never fires blind.
+#[tauri::command]
+fn service_go_back(app: tauri::AppHandle, state: State<'_, AppState>) {
+    #[cfg(target_os = "windows")]
+    {
+        let active = state.active.lock().unwrap().clone();
+        if let Some(label) = active {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.with_webview(|platform| {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+                    if let Ok(core) = unsafe { platform.controller().CoreWebView2() } {
+                        let core: ICoreWebView2 = core;
+                        let _ = unsafe { core.GoBack() };
+                    }
+                });
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state);
+    }
+}
+
+/// History forward on the active service (v0.18.3), the twin
+/// of service_go_back.
+#[tauri::command]
+fn service_go_forward(app: tauri::AppHandle, state: State<'_, AppState>) {
+    #[cfg(target_os = "windows")]
+    {
+        let active = state.active.lock().unwrap().clone();
+        if let Some(label) = active {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.with_webview(|platform| {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+                    if let Ok(core) = unsafe { platform.controller().CoreWebView2() } {
+                        let core: ICoreWebView2 = core;
+                        let _ = unsafe { core.GoForward() };
+                    }
+                });
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state);
+    }
+}
+
+/// Ask for one service's fresh navigation state (v0.18.3):
+/// the UI calls this after switching, because the page may
+/// have moved while the service was parked. The answer rides
+/// the same "nav-state" event the watchers emit; a missing
+/// webview answers honestly disabled.
+#[tauri::command]
+fn service_nav_state(app: tauri::AppHandle, id: String) {
+    #[cfg(target_os = "windows")]
+    {
+        let label = label_for(&id);
+        match app.get_webview(&label) {
+            Some(wv) => {
+                let app2 = app.clone();
+                let id2 = id.clone();
+                let _ = wv.with_webview(move |platform| {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+                    match unsafe { platform.controller().CoreWebView2() } {
+                        Ok(core) => {
+                            let core: ICoreWebView2 = core;
+                            emit_nav_state(&app2, &id2, &core);
+                        }
+                        Err(_) => {
+                            let _ = app2.emit_to(
+                                UI_LABEL,
+                                "nav-state",
+                                (id2.clone(), false, false, String::new()),
+                            );
+                        }
+                    }
+                });
+            }
+            None => {
+                let _ = app.emit_to(
+                    UI_LABEL,
+                    "nav-state",
+                    (id.clone(), false, false, String::new()),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app.emit_to(UI_LABEL, "nav-state", (id, false, false, String::new()));
+    }
+}
+
+/// The webview's current URL (v0.18.3), the copy-address
+/// fallback before any watcher report has landed.
+#[tauri::command]
+fn service_current_url(app: tauri::AppHandle, id: String) -> Option<String> {
+    app.get_webview(&label_for(&id))
+        .and_then(|wv| wv.url().ok())
+        .map(|u| u.to_string())
+}
+
+/// Manual recovery from the crash panel (v0.18.3): reload
+/// the service, recreating its webview from the remembered
+/// URL when the browser process took it down entirely. The
+/// automatic-recovery budget refills in full — the user
+/// asked, so the next crash earns its one automatic try
+/// again. `role` is the UI's current truth ("active" /
+/// "companion") for restoring the slot a recreation clears.
+#[tauri::command]
+async fn reload_service_id(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    role: String,
+) -> Result<(), String> {
+    let _lifecycle = state.lifecycle.lock().unwrap();
+    if !valid_id(&id) {
+        return Err("invalid service id".into());
+    }
+    let label = label_for(&id);
+    {
+        let mut map = state.crash_state.lock().unwrap();
+        let entry = map.entry(id.clone()).or_default();
+        entry.auto_used = false;
+        entry.unresponsive_count = 0;
+        entry.unresponsive_marked = false;
+        entry.last_recovery_ms = unix_ms();
+    }
+    let was_crashed = state.crashed.lock().unwrap().remove(&label);
+    if let Some(wv) = app.get_webview(&label) {
+        let _ = wv.reload();
+    } else {
+        recreate_service_webview(&app, &state, &id)?;
+        // The recreation restored the slots it captured; the
+        // UI's role wins when they disagree (the user may
+        // have switched panes while the panel was up).
+        if role == "active" {
+            *state.active.lock().unwrap() = Some(label.clone());
+        } else if role == "companion" {
+            *state.companion.lock().unwrap() = Some(label.clone());
+        }
+        let mut mru = state.alive_mru.lock().unwrap();
+        if !mru.contains(&label) {
+            mru.insert(0, label.clone());
+        }
+    }
+    if was_crashed {
+        let _ = app.emit_to(UI_LABEL, "service-recovered", id.clone());
+    }
+    layout_now(&app, &state);
+    Ok(())
+}
+
+/// "Tunggu" on the unresponsive panel (v0.18.3): the user
+/// chooses to wait, so the mark clears and the page comes
+/// back exactly as it was. If it is still hung, the repeat
+/// ProcessFailed events re-mark it on their own.
+#[tauri::command]
+fn service_wait_recovery(app: tauri::AppHandle, state: State<'_, AppState>, id: String) {
+    {
+        let mut map = state.crash_state.lock().unwrap();
+        if let Some(entry) = map.get_mut(&id) {
+            entry.unresponsive_marked = false;
+            entry.unresponsive_count = 0;
+        }
+    }
+    if state.crashed.lock().unwrap().remove(&label_for(&id)) {
+        let _ = app.emit_to(UI_LABEL, "service-recovered", id.clone());
+    }
+    layout_now(&app, &state);
+}
+
+/// Show a downloaded file selected in the file manager
+/// (Explorer on Windows, Finder on macOS). On Linux there is
+/// no portable "select this file" verb, so the containing
+/// folder is opened with `xdg-open` instead (Fase 0).
 #[tauri::command]
 fn reveal_file(path: String) -> Result<(), String> {
-    std::process::Command::new("explorer")
-        .arg(format!("/select,\"{path}\""))
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        // S31: path as a separate argument — never interpolated
+        // into one string, so a quote inside the path cannot
+        // split the /select argument (opener-crate pattern).
+        std::process::Command::new("explorer")
+            .arg("/select,")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let target = std::path::Path::new(&path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from(&path));
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 /// Open a downloaded file with its default application
@@ -3132,9 +5295,24 @@ fn open_file(path: String) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        Err("windows only".into())
+        // `open` hands the file to its default application,
+        // the macOS counterpart of the ShellExecuteW "open"
+        // verb above (Fase 0).
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -3142,8 +5320,17 @@ fn open_file(path: String) -> Result<(), String> {
 /// newer one from the repo). Applies to service webviews created
 /// after this call; alive ones keep the script they started with.
 #[tauri::command]
-fn set_adblock_script(state: State<'_, AppState>, script: String) {
+fn set_adblock_script(state: State<'_, AppState>, script: String) -> Result<(), String> {
+    // S6 (v0.17.2): the script is code injected into YouTube
+    // webviews — refuse anything above 128 KB, so a compromised
+    // or corrupted download cannot smuggle a large payload in.
+    // The JS side already checks the SHA-256 of the download
+    // against the hash pinned in main.js; this is the second gate.
+    if script.len() > 128 * 1024 {
+        return Err("adblock script too large".into());
+    }
     *state.adblock_script.lock().unwrap() = script;
+    Ok(())
 }
 
 /// Switch the YouTube adblock on or off (applies at webview
@@ -3174,6 +5361,12 @@ fn load_config(app: tauri::AppHandle) -> Option<String> {
 /// resurrected.
 #[tauri::command]
 fn save_config(app: tauri::AppHandle, data: String) -> Result<(), String> {
+    // S27: serialize with write_lock_store — both write
+    // config.json through the same .tmp file.
+    // (E0716 fix: bind the state first so the guard's borrow
+    // outlives the temporary `app.state::<AppState>()`.)
+    let state = app.state::<AppState>();
+    let _config_guard = state.config_lock.lock().unwrap();
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let data = preserve_lock_key(&dir.join("config.json"), data);
@@ -3287,6 +5480,13 @@ fn read_lock_store(app: &tauri::AppHandle) -> Option<LockStore> {
 }
 
 fn write_lock_store(app: &tauri::AppHandle, store: Option<&LockStore>) -> Result<(), String> {
+    // S27: serialize with save_config — both write config.json
+    // through the same .tmp file. Callers must not hold
+    // config_lock already (write_config_value does not take it).
+    // (E0716 fix: bind the state first so the guard's borrow
+    // outlives the temporary `app.state::<AppState>()`.)
+    let state = app.state::<AppState>();
+    let _config_guard = state.config_lock.lock().unwrap();
     let mut cfg = read_config_value(app);
     if !cfg.is_object() {
         cfg = serde_json::json!({});
@@ -3522,6 +5722,11 @@ fn lock_setup(
 ) -> Result<(), String> {
     if !valid_pin(&pin) {
         return Err("PIN harus 4–6 digit angka.".to_string());
+    }
+    // R42: setup must not silently replace an existing PIN —
+    // changing the PIN goes through lock_change (old PIN first).
+    if read_lock_store(&app).is_some() {
+        return Err("PIN sudah diatur — pakai Ganti PIN.".to_string());
     }
     let token = random_token()?;
     let blob = dpapi_protect(&token, Some(pin.as_bytes()))?;
@@ -3968,13 +6173,38 @@ pub fn run() {
                     use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
                     if event.state() == ShortcutState::Pressed {
                         if shortcut.key == Code::Space && shortcut.mods == Modifiers::ALT {
+                            // Focus the UI webview first (v0.16.7): the
+                            // event alone only reaches the page — while
+                            // the user sits inside a service webview,
+                            // that control holds the OS keyboard focus,
+                            // so keystrokes would keep landing in the
+                            // service page instead of the palette.
+                            if let Some(wv) = app.get_webview(UI_LABEL) {
+                                let _ = wv.set_focus();
+                            }
                             let _ = app.emit_to(UI_LABEL, "quick-switch", ());
                         } else if shortcut.key == Code::Comma && shortcut.mods == Modifiers::CONTROL {
+                            if let Some(wv) = app.get_webview(UI_LABEL) {
+                                let _ = wv.set_focus();
+                            }
                             let _ = app.emit_to(UI_LABEL, "shortcut-settings", ());
                         } else if shortcut.key == Code::KeyL
                             && shortcut.mods == (Modifiers::ALT | Modifiers::SHIFT)
                         {
+                            if let Some(wv) = app.get_webview(UI_LABEL) {
+                                let _ = wv.set_focus();
+                            }
                             let _ = app.emit_to(UI_LABEL, "lock-app", ());
+                        } else if shortcut.key == Code::Tab
+                            && shortcut.mods == Modifiers::CONTROL
+                        {
+                            // Ctrl+Tab: next service in sidebar order.
+                            let _ = app.emit_to(UI_LABEL, "shortcut-cycle", 1i32);
+                        } else if shortcut.key == Code::Tab
+                            && shortcut.mods == (Modifiers::CONTROL | Modifiers::SHIFT)
+                        {
+                            // Ctrl+Shift+Tab: previous service in sidebar order.
+                            let _ = app.emit_to(UI_LABEL, "shortcut-cycle", -1i32);
                         } else if let Some(idx) = shortcut_index(shortcut.key) {
                             let _ = app.emit_to(UI_LABEL, "shortcut-switch", idx);
                         }
@@ -3989,6 +6219,7 @@ pub fn run() {
             adblock_script: Mutex::new(BUNDLED_YT_ADBLOCK.to_string()),
             adblock_enabled: Mutex::new(true),
             lifecycle: Mutex::new(()),
+            config_lock: Mutex::new(()),
             profile_gen: Mutex::new(HashMap::new()),
             gate_check_worker: std::sync::atomic::AtomicBool::new(false),
             notif_save_worker: std::sync::atomic::AtomicBool::new(false),
@@ -4044,7 +6275,7 @@ pub fn run() {
             // update installers (source "sodium-update"),
             // which keep their separate updater flow: the UI
             // never shows them in the downloads drawer.
-            attach_download_observer(app.handle(), &ui_wv, "sodium-update");
+            attach_download_observer(app.handle(), &ui_wv, "sodium-update", None);
             *state.main_window.lock().unwrap() = Some(window);
             if let Ok(dir) = app.path().download_dir() {
                 *state.download_dir.lock().unwrap() = dir;
@@ -4076,11 +6307,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             switch_service,
+            focus_active_service,
             start_service_hidden,
             set_services_visible,
+            set_services_parked,
             set_drawer_open,
             close_service,
             close_webview,
+            free_ram,
             set_pinned,
             set_max_alive,
             set_service_zoom,
@@ -4101,6 +6335,12 @@ pub fn run() {
             run_installer,
             alive_services,
             reload_service,
+            service_go_back,
+            service_go_forward,
+            service_nav_state,
+            service_current_url,
+            reload_service_id,
+            service_wait_recovery,
             reveal_file,
             open_file,
             copy_file_to_clipboard,
@@ -4111,6 +6351,7 @@ pub fn run() {
             download_resume,
             download_live_ids,
             files_exist,
+            file_sha256,
             load_config,
             save_config,
             export_config,
@@ -4162,6 +6403,16 @@ pub fn run() {
                             .app_handle()
                             .global_shortcut()
                             .register_multiple(focus_shortcuts());
+                        // v0.18.0: re-run the layout pass on focus
+                        // regain (alt-tab back, tray restore,
+                        // restore from minimize). A restore first
+                        // reports a tiny size and only later the
+                        // real one; the degenerate pass is skipped
+                        // inside apply_window_layout, and this
+                        // pass restores the full bounds once the
+                        // size is healthy again. Layout is
+                        // idempotent, so the extra call is cheap.
+                        apply_window_layout(&window.app_handle(), window);
                     }
                     WindowEvent::Focused(false) => {
                         let _ = window
@@ -4186,25 +6437,7 @@ pub fn run() {
                 }
             }
             if let WindowEvent::Resized(_) = event {
-                let app = window.app_handle();
-                let (ui_pos, ui_size) = full_bounds(window);
-                if let Some(wv) = app.get_webview(UI_LABEL) {
-                    let _ = wv.set_position(ui_pos);
-                    let _ = wv.set_size(ui_size);
-                }
-                if let Some(wv) = app.get_webview(POPUP_LABEL) {
-                    let (ppos, psize) = popup_bounds(window);
-                    let _ = wv.set_position(ppos);
-                    let _ = wv.set_size(psize);
-                }
-                // Service webviews follow the one layout pass:
-                // the active service (and a split companion) get
-                // their new bounds, parked ones just track the
-                // new full size so they are already correct when
-                // activated.
-                let state = app.state::<AppState>();
-                layout_services(&app, &state, window);
-                schedule_gate_check(&app);
+                apply_window_layout(&window.app_handle(), window);
             }
             // Moving between monitors can flip the split gate
             // either way; recheck it (debounced inside
@@ -4240,7 +6473,13 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_unread, valid_id, valid_url};
+    use super::{
+        clamp_split_ratio, companion_rect, crash_action, layout_order, load_tick,
+        load_transition, main_pane_size, modal_park_active, pane_rect_for, parse_unread,
+        split_pane_widths, unresponsive_should_mark, valid_id, valid_url, CrashAction,
+        LoadEvent, LoadPhase, LoadState, LogicalPosition, LogicalSize, PaneRect, PARK_POS,
+    };
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn unread_from_titles() {
@@ -4263,6 +6502,276 @@ mod tests {
         assert!(!valid_id("wa\\1"));
         assert!(!valid_id("WA"));
         assert!(!valid_id(&"x".repeat(65)));
+    }
+
+    #[test]
+    fn crash_kinds_map_to_recovery_actions() {
+        // COREWEBVIEW2_PROCESS_FAILED_KIND values, locked
+        // binding webview2-com-sys 0.39.1.
+        assert_eq!(crash_action(0), CrashAction::Recreate); // browser
+        assert_eq!(crash_action(1), CrashAction::Reload); // render
+        assert_eq!(crash_action(2), CrashAction::Unresponsive);
+        assert_eq!(crash_action(3), CrashAction::Ignore); // frame render
+        assert_eq!(crash_action(4), CrashAction::Ignore); // utility
+        assert_eq!(crash_action(5), CrashAction::Ignore); // sandbox helper
+        assert_eq!(crash_action(6), CrashAction::Ignore); // GPU
+        assert_eq!(crash_action(7), CrashAction::Ignore); // PPAPI plugin
+        assert_eq!(crash_action(8), CrashAction::Ignore); // PPAPI broker
+        assert_eq!(crash_action(9), CrashAction::Ignore); // unknown
+        assert_eq!(crash_action(-1), CrashAction::Ignore);
+        assert_eq!(crash_action(99), CrashAction::Ignore);
+    }
+
+    #[test]
+    fn unresponsive_marks_from_second_event() {
+        assert!(!unresponsive_should_mark(0));
+        assert!(!unresponsive_should_mark(1));
+        assert!(unresponsive_should_mark(2));
+        assert!(unresponsive_should_mark(5));
+    }
+
+    #[test]
+    fn split_panes_share_width_left_by_drawer() {
+        // Split gate minimum: 1600px window, 1524px content,
+        // 380px drawer. Both panes keep the 400px minimum
+        // against the reduced width, and the parts sum back
+        // to the content width.
+        assert_eq!(split_pane_widths(1524.0, 380.0, 0.5), (569.0, 569.0));
+        assert_eq!(split_pane_widths(1524.0, 380.0, 0.95), (738.0, 400.0));
+        assert_eq!(split_pane_widths(1524.0, 380.0, 0.05), (400.0, 738.0));
+        // No drawer: geometry is exactly what it was before.
+        assert_eq!(split_pane_widths(1524.0, 0.0, 0.5), (759.0, 759.0));
+        // Too narrow for two minimum panes: halve, never
+        // negative; a drawer wider than the content: zeros.
+        assert_eq!(split_pane_widths(606.0, 0.0, 0.9), (300.0, 300.0));
+        assert_eq!(split_pane_widths(300.0, 380.0, 0.5), (0.0, 0.0));
+        assert_eq!(clamp_split_ratio(0.5, 6.0), 0.5);
+    }
+
+    #[test]
+    fn parked_size_matches_main_pane() {
+        // Single mode, no drawer: full content.
+        let content = LogicalSize::new(1524.0, 800.0);
+        assert_eq!(
+            main_pane_size(content, false, 0.0, 0.5),
+            LogicalSize::new(1524.0, 800.0)
+        );
+        // Single mode with the pinned drawer: content minus
+        // the drawer, exactly where the active service sits.
+        assert_eq!(
+            main_pane_size(content, false, 380.0, 0.5),
+            LogicalSize::new(1144.0, 800.0)
+        );
+        // Split with drawer: the main pane of
+        // split_pane_widths, so a parked service switched
+        // into the main pane never resizes.
+        assert_eq!(
+            main_pane_size(content, true, 380.0, 0.5),
+            LogicalSize::new(569.0, 800.0)
+        );
+        // Companion rect: right of main + divider, below
+        // the 32px header strip.
+        let rect = companion_rect(LogicalPosition::new(76.0, 44.0), content, 380.0, 0.5);
+        assert_eq!(
+            rect,
+            PaneRect { x: 651.0, y: 76.0, w: 569.0, h: 768.0 }
+        );
+    }
+
+    #[test]
+    fn layout_order_covers_before_parking_outgoing() {
+        let rect = |x: f64, w: f64| PaneRect { x, y: 44.0, w, h: 800.0 };
+        // Switch A -> B with C already parked: C resizes
+        // off-screen first, B lands final, only then A parks.
+        let desired = vec![("service-b".to_string(), rect(76.0, 1144.0))];
+        let parked = vec!["service-a".to_string(), "service-c".to_string()];
+        let was: HashSet<String> = ["service-a".to_string()].into_iter().collect();
+        let last: HashMap<String, PaneRect> = [
+            ("service-a".to_string(), rect(76.0, 1144.0)),
+            ("service-c".to_string(), rect(-32000.0, 1524.0)),
+        ]
+        .into_iter()
+        .collect();
+        let (first, panes, last_parked) = layout_order(&desired, &parked, &was, &last);
+        assert_eq!(first, vec!["service-c".to_string()]);
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].0, "service-b");
+        assert_eq!(last_parked, vec!["service-a".to_string()]);
+        // Split swap: both panes stay visible; the pane
+        // shrinking into the companion slot moves before
+        // the pane widening into the main slot.
+        let desired = vec![
+            ("service-a".to_string(), rect(651.0, 569.0)),
+            ("service-b".to_string(), rect(76.0, 569.0)),
+        ];
+        let was: HashSet<String> = ["service-a".to_string(), "service-b".to_string()]
+            .into_iter()
+            .collect();
+        let last: HashMap<String, PaneRect> = [
+            ("service-a".to_string(), rect(76.0, 738.0)),
+            ("service-b".to_string(), rect(820.0, 400.0)),
+        ]
+        .into_iter()
+        .collect();
+        let (_, panes, _) = layout_order(&desired, &[], &was, &last);
+        assert_eq!(panes[0].0, "service-a");
+        assert_eq!(panes[1].0, "service-b");
+    }
+
+    #[test]
+    fn modal_park_yields_to_lock_and_popup() {
+        // Modal up, nothing hiding: park governs.
+        assert!(modal_park_active(false, false, true));
+        // No modal: never park-blocked.
+        assert!(!modal_park_active(false, false, false));
+        // Lock screen and link popup hide, park or not.
+        assert!(!modal_park_active(true, false, true));
+        assert!(!modal_park_active(false, true, true));
+        assert!(!modal_park_active(true, true, true));
+    }
+
+    #[test]
+    fn modal_park_keeps_pane_size() {
+        // Companion pane under a modal: off-screen, own
+        // final size untouched, so the return is a pure
+        // move and the page never reflows.
+        let companion = PaneRect { x: 651.0, y: 76.0, w: 569.0, h: 768.0 };
+        assert_eq!(
+            pane_rect_for(companion, true),
+            PaneRect { x: PARK_POS, y: PARK_POS, w: 569.0, h: 768.0 }
+        );
+        // Outside the modal the rect passes through.
+        assert_eq!(pane_rect_for(companion, false), companion);
+    }
+
+    #[test]
+    fn load_state_follows_navigation_id() {
+        let mut st = LoadState::initial(7, "https://example.com/", 1000);
+        // Initial events adopt the NavigationId without
+        // restarting the clock.
+        assert!(load_transition(
+            &mut st,
+            &LoadEvent::Content { navigation_id: 42 },
+            1200
+        ));
+        assert_eq!(st.phase, LoadPhase::Content);
+        assert_eq!(st.navigation_id, Some(42));
+        assert_eq!(st.started_ms, 1000);
+        // A stale navigation cannot move or close the bar.
+        assert!(!load_transition(
+            &mut st,
+            &LoadEvent::Dom { navigation_id: 41 },
+            1300
+        ));
+        assert!(!load_transition(
+            &mut st,
+            &LoadEvent::Completed { navigation_id: 41, success: true },
+            1400
+        ));
+        assert_eq!(st.phase, LoadPhase::Content);
+        // Redirect: same id, clock kept, phase kept.
+        assert!(!load_transition(
+            &mut st,
+            &LoadEvent::Starting {
+                navigation_id: 42,
+                uri: "https://example.com/home".to_string(),
+                redirected: true,
+            },
+            1500
+        ));
+        assert_eq!(st.started_ms, 1000);
+        assert_eq!(st.phase, LoadPhase::Content);
+        // Forward stages, then terminal.
+        assert!(load_transition(
+            &mut st,
+            &LoadEvent::Dom { navigation_id: 42 },
+            1600
+        ));
+        assert!(load_transition(
+            &mut st,
+            &LoadEvent::Completed { navigation_id: 42, success: false },
+            1700
+        ));
+        assert_eq!(st.phase, LoadPhase::Failed);
+        // A new navigation restarts cleanly.
+        assert!(load_transition(
+            &mut st,
+            &LoadEvent::Starting {
+                navigation_id: 43,
+                uri: "https://example.com/next".to_string(),
+                redirected: false,
+            },
+            2000
+        ));
+        assert_eq!(st.phase, LoadPhase::Starting);
+        assert_eq!(st.started_ms, 2000);
+    }
+
+    #[test]
+    fn load_state_download_and_expiry() {
+        // Download replacing the navigation: candidate at
+        // 700ms with no ContentLoading closes as Done.
+        let mut st = LoadState::initial(1, "https://example.com/file.zip", 0);
+        // The initial navigation finally observed: its id is
+        // adopted into the pre-add_child state without
+        // restarting the clock, and nothing visible changed,
+        // so there is nothing new to report to the UI.
+        assert!(!load_transition(
+            &mut st,
+            &LoadEvent::Starting {
+                navigation_id: 9,
+                uri: "https://example.com/file.zip".to_string(),
+                redirected: false,
+            },
+            0
+        ));
+        assert_eq!(st.phase, LoadPhase::Starting);
+        assert_eq!(st.navigation_id, Some(9));
+        assert_eq!(st.started_ms, 0);
+        assert!(load_transition(
+            &mut st,
+            &LoadEvent::Download {
+                uri: "https://example.com/file.zip".to_string()
+            },
+            100
+        ));
+        assert!(!load_tick(&mut st, 799));
+        assert!(load_tick(&mut st, 800));
+        assert_eq!(st.phase, LoadPhase::Done);
+        // ContentLoading cancels the candidate: the document
+        // is real and the bar keeps following it.
+        let mut st = LoadState::initial(1, "https://example.com/file.zip", 0);
+        load_transition(
+            &mut st,
+            &LoadEvent::Download {
+                uri: "https://example.com/file.zip".to_string()
+            },
+            100,
+        );
+        load_transition(&mut st, &LoadEvent::Content { navigation_id: 9 }, 200);
+        assert!(!load_tick(&mut st, 5000));
+        assert_eq!(st.phase, LoadPhase::Content);
+        // A download during Content never kills the bar.
+        assert!(!load_transition(
+            &mut st,
+            &LoadEvent::Download {
+                uri: "https://example.com/file.zip".to_string()
+            },
+            300
+        ));
+        // No terminal event for 90s: expire, never Done.
+        assert!(load_tick(&mut st, 90_000));
+        assert_eq!(st.phase, LoadPhase::Expired);
+        // Builder safety net only touches id-less initials.
+        let mut st = LoadState::initial(1, "https://example.com/", 0);
+        assert!(load_transition(&mut st, &LoadEvent::PageStarted, 100));
+        assert_eq!(st.phase, LoadPhase::Content);
+        assert!(load_transition(&mut st, &LoadEvent::PageFinished, 200));
+        assert_eq!(st.phase, LoadPhase::Done);
+        let mut st = LoadState::initial(1, "https://example.com/", 0);
+        load_transition(&mut st, &LoadEvent::Content { navigation_id: 5 }, 100);
+        assert!(!load_transition(&mut st, &LoadEvent::PageFinished, 200));
+        assert_eq!(st.phase, LoadPhase::Content);
     }
 
     #[test]
